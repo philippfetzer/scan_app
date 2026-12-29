@@ -6,14 +6,17 @@ Versions follow [Semantic Versioning](https://semver.org). The number is set in 
 
 ## Steps
 
+Everything runs on the maintainer's PC. The project does not use GitHub Actions.
+
 1. On a branch from `dev`: set the version, complete `CHANGELOG.md`, check https://rustsec.org for `schannel`, merge into `dev`.
-2. Open a pull request from `dev` to `main`. All checks must pass. Merge with a merge commit.
-3. Tag the merge commit. GitHub builds both platforms, installs, updates and removes each of them once, and creates a **draft** release.
-4. Download the draft into an empty folder and compare it with `SHA256SUMS.txt`.
-5. Sign `update.json` with the offline key and upload `update.json.sig`:
+2. Run `tools\check.ps1 -Pdf`. If everything passes, open a pull request from `dev` to `main` and merge it with a merge commit.
+3. Check out the merge commit and run `tools\release.ps1`. It builds the installers for both platforms, the checksums and the release page into `target`.
+4. Try the installers: install, update over the previous version, remove. `tools\test-installer.ps1` does this on a PC or virtual machine without Me.Scan.
+5. Sign `update.json` with the offline key:
    `cargo run -p update --example key -- sign <key file> <folder>\update.json`
    This also checks that the installers in the folder match the list.
-6. Publish. From then on the tag and the files are immutable. A mistake is fixed with a new version, never by replacing files.
+6. Tag the merge commit, create a **draft** release with all files, download it again and compare it with `SHA256SUMS.txt`.
+7. Publish. From then on the tag and the files are immutable. A mistake is fixed with a new version, never by replacing files.
 
 Every step that changes `main`, a tag or a release needs the maintainer's explicit go.
 

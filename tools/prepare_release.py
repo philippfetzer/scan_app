@@ -37,7 +37,7 @@ def main() -> int:
     sums = [f"{hashlib.sha256((folder / n).read_bytes()).hexdigest()}  {n}\n" for n in names]
     (folder / "SHA256SUMS.txt").write_text("".join(sums), "utf-8", newline="\n")
     log = pathlib.Path("CHANGELOG.md").read_text("utf-8")
-    part = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)", log, re.M | re.S)
+    part = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |^\[Unreleased\]:|\Z)", log, re.M | re.S)
     if not part:
         sys.exit(f"CHANGELOG.md has no section for {version}")
     overview, _, changes = part.group(1).strip().partition("\n### ")
