@@ -1,5 +1,5 @@
 # Installs, updates and removes Me.Scan for real. Needs administrator rights and a PC without Me.Scan,
-# so it is meant for the build machines of GitHub.
+# so use a virtual machine or a spare PC.
 param([Parameter(Mandatory)][string]$Setup)
 $ErrorActionPreference = 'Stop'
 $target = "$env:ProgramFiles\Me.Scan"
