@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-30
+
 The first release: everything the Epson ET-2950 can do over the network, in one small Windows app.
 
 ### New
@@ -25,3 +27,6 @@ The first release: everything the Epson ET-2950 can do over the network, in one 
 - Text recognition is not available for Hindi.
 - The button on the printer needs a network that Windows treats as private.
 - The x64 version on an ARM64 PC can crash while closing after it has drawn a PDF. Use the ARM64 version there.
+
+[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...dev
+[1.0.0]: https://github.com/philippfetzer/scan_app/releases/tag/v1.0.0
