@@ -1,0 +1,16 @@
+install-title = Me.Scan {version} इंस्टॉल करें?
+install-text = अपने Epson ET-2950 से स्कैन और प्रिंट करें और उसकी स्थिति देखें। Me.Scan खुला है तो पहले बंद किया जाएगा।
+install = इंस्टॉल करें
+install-running = Me.Scan इंस्टॉल हो रहा है…
+remove-title = Me.Scan हटाएँ?
+remove-text = आपके स्कैन और सेटिंग्स बने रहेंगे।
+remove = हटाएँ
+remove-running = Me.Scan हटाया जा रहा है…
+removed-title = Me.Scan हटा दिया गया
+removed-text = आपके स्कैन और सेटिंग्स अभी भी %LOCALAPPDATA%\Me.Scan में हैं। ज़रूरत न हो तो यह फ़ोल्डर हटा दें।
+error-title = यह नहीं हो पाया
+busy = Me.Scan अभी काम कर रहा है। स्कैन या प्रिंट पूरा करके फिर कोशिश करें।
+disk-full = ड्राइव पर पर्याप्त खाली जगह नहीं है।
+damaged = फ़ाइल अधूरी है। इसे फिर से डाउनलोड करें।
+failed = Windows ने एक बदलाव रोक दिया। PC को रीस्टार्ट करके फिर कोशिश करें।
+needs-windows-11 = Me.Scan के लिए Windows 11 ज़रूरी है।

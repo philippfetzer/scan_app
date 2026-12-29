@@ -1,0 +1,582 @@
+//! Printing files and sessions, copying documents and cards.
+use super::{editor::PageSet, *};
+use document::{imaging, rendering};
+use printer::{
+    ipp,
+    printing::{self, Paper, PrintSettings, Raster},
+};
+
+#[derive(Clone)]
+pub enum Source {
+    File(PathBuf),
+    Session(PageSet),
+    /// Copies: scans at 300 dpi
+    Images(Vec<Vec<u8>>),
+    /// Front and back of a card on one sheet
+    Card(Vec<u8>, Vec<u8>),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum What {
+    #[default]
+    Document,
+    Copy,
+    Card,
+}
+
+/// Picture of the first sheet with the number of pages. The number tells late answers apart.
+#[derive(Default)]
+pub struct Sheet {
+    number: u64,
+    picture: Option<(EncodedImage, u32)>,
+}
+
+pub struct Form {
+    pub what: What,
+    pub sheet: Sheet,
+    pub source: Option<Source>,
+    pub password: String,
+    pub copies: u32,
+    pub colour: bool,
+    pub duplex: bool,
+    pub best: bool,
+    /// Front of a card while the user turns it over
+    pub card: Option<Vec<u8>>,
+}
+
+impl Default for Form {
+    fn default() -> Self {
+        Self {
+            what: What::Document,
+            sheet: Sheet::default(),
+            source: None,
+            password: String::new(),
+            copies: 1,
+            colour: true,
+            duplex: false,
+            best: false,
+            card: None,
+        }
+    }
+}
+
+pub struct PrintJob {
+    pub cancel: CancelToken,
+    pub state: Option<JobState>,
+    pub stopping: bool,
+}
+
+impl PrintJob {
+    pub fn new(cancel: CancelToken) -> Self {
+        Self {
+            cancel,
+            state: None,
+            stopping: false,
+        }
+    }
+}
+
+const MAX_PAGES: u32 = 200;
+
+fn paper() -> Paper {
+    if crate::format::letter_paper() {
+        Paper::Letter
+    } else {
+        Paper::A4
+    }
+}
+
+fn raster(source: &Source, password: &str, s: PrintSettings, cancel: &CancelToken) -> Result<Raster, String> {
+    let (w, h) = s.paper.pixels();
+    let sheet = (w as u32, h as u32);
+    let problem = |e: document::Error| i18n::document_error(&e).to_owned();
+    let mut out = Raster::new(s);
+    let mut add = |i: &image::RgbImage, total| {
+        if cancel.is_cancelled() {
+            return Err(i18n::printer_error(&printer::Error::Cancelled));
+        }
+        out.add(i.as_raw(), total).map_err(|e| {
+            if e == printer::Error::TooLarge {
+                t("too-large").into()
+            } else {
+                i18n::printer_error(&e)
+            }
+        })
+    };
+    match source {
+        Source::File(path) => {
+            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty())).map_err(problem)?;
+            let total = f.pages().map_err(problem)?;
+            if total > MAX_PAGES {
+                return Err(tf("print-too-long", &[("n", &MAX_PAGES.to_string())]));
+            }
+            for n in 0..total {
+                add(&f.sheet(n, sheet).map_err(problem)?, total)?;
+            }
+        }
+        Source::Session(set) => {
+            if set.pages.len() > MAX_PAGES as usize {
+                return Err(tf("print-too-long", &[("n", &MAX_PAGES.to_string())]));
+            }
+            for p in &set.pages {
+                let i = set.finished(p).map_err(problem)?;
+                let i = if i.width() > i.height() {
+                    image::imageops::rotate90(&i)
+                } else {
+                    i
+                };
+                add(
+                    &imaging::compose(sheet, &[(i, p.dpi)], printing::DPI),
+                    set.pages.len() as u32,
+                )?;
+            }
+        }
+        Source::Images(list) => {
+            for d in list {
+                let i = imaging::decode(d).map_err(problem)?;
+                add(&imaging::compose(sheet, &[(i, 300)], printing::DPI), list.len() as u32)?;
+            }
+        }
+        Source::Card(front, back) => {
+            let cut = |d: &[u8]| -> Result<(image::RgbImage, u32), String> {
+                let i = imaging::decode(d).map_err(problem)?;
+                let mut steps = imaging::Steps::default();
+                document::detect::examine(&i, true).1.apply(&mut steps);
+                Ok((imaging::render(i, &steps, true), 300))
+            };
+            add(&imaging::compose(sheet, &[cut(front)?, cut(back)?], printing::DPI), 1)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Sends every copy as its own job, because the printer ignores the number of copies. Waits for each one.
+fn print(
+    mut printer: printer::Printer,
+    r: &Raster,
+    copies: u32,
+    cancel: &CancelToken,
+    tell: impl Fn(JobState),
+) -> Result<(), String> {
+    for _ in 0..copies {
+        let paired = machine::paired().map_err(|e| i18n::printer_error(&e))?;
+        if paired.fingerprint != printer.fingerprint || paired.uuid != printer.uuid {
+            return Err(t("error-certificate").into());
+        }
+        let (used, number) = machine::with_device(&printer, cancel, |p| {
+            printing::print(p, r, cancel).map(|id| (p.clone(), id))
+        })
+        .map_err(|e| {
+            config::log(&format!("print: {e}"));
+            if e == printer::Error::ReplyLost {
+                t("print-unknown").to_owned()
+            } else {
+                i18n::printer_error(&e)
+            }
+        })?;
+        printer = used;
+        let number = number.filter(|id| *id > 0).ok_or(t("print-unknown"))?;
+        let mut lost = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(if printing::cancel_job(&printer, number).is_ok() {
+                    t("print-cancelled")
+                } else {
+                    t("print-unknown")
+                }
+                .into());
+            }
+            match ipp::job_state(&printer, number, cancel) {
+                Ok(JobState::Done) => break,
+                Ok(JobState::Cancelled) => return Err(t("print-cancelled").into()),
+                Ok(JobState::Failed) => return Err(t("print-failed").into()),
+                Ok(JobState::Unknown) => {
+                    lost += 1;
+                    if lost > 5 {
+                        return Err(t("print-unknown").into());
+                    }
+                }
+                Ok(s) => {
+                    lost = 0;
+                    tell(s);
+                }
+                Err(printer::Error::Cancelled) => continue,
+                // The job runs on without us. Never send it again on our own.
+                Err(_) => {
+                    lost += 1;
+                    if lost > 5 {
+                        return Err(t("print-unknown").into());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    Ok(())
+}
+
+/// Draws the first sheet small, the same way as for the printer.
+fn first_sheet(source: &Source, password: &str, colour: bool) -> Option<(EncodedImage, u32)> {
+    const DPI: u32 = 72;
+    let (w, h) = paper().pixels();
+    let small = |v: usize| v as u32 * DPI / printing::DPI;
+    let sheet = (small(w), small(h));
+    let (i, pages) = match source {
+        Source::File(path) => {
+            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty())).ok()?;
+            (f.sheet(0, sheet).ok()?, f.pages().ok()?)
+        }
+        Source::Session(set) => (
+            super::editor::sheet_preview(set, sheet, DPI).ok()?,
+            set.pages.len() as u32,
+        ),
+        Source::Images(_) | Source::Card(..) => return None,
+    };
+    let i = image::DynamicImage::ImageRgb8(i);
+    let i = if colour {
+        i
+    } else {
+        image::DynamicImage::ImageLuma8(i.to_luma8())
+    };
+    Some((EncodedImage::new(imaging::encode_jpeg(&i, 85).ok()?), pages))
+}
+
+impl Main {
+    /// Draws the sheet anew when something changed that is visible on it.
+    pub(super) fn preview_sheet(&mut self, c: &Ctx) {
+        let number = ticket();
+        self.print.sheet.number = number;
+        let Some(source) = self.print.source.clone() else {
+            self.print.sheet.picture = None;
+            return;
+        };
+        let (password, colour) = (self.print.password.clone(), self.print.colour);
+        c.spawn_background(move |_| Msg::Sheet(number, first_sheet(&source, &password, colour)));
+    }
+
+    pub(super) fn sheet_ready(&mut self, number: u64, picture: Option<(EncodedImage, u32)>) {
+        if self.print.sheet.number == number {
+            self.print.sheet.picture = picture;
+        }
+    }
+
+    /// Page images are immutable, editing instructions are not. Resolve again at Print.
+    pub(super) fn current_source(&self, source: Source) -> Option<Source> {
+        match source {
+            Source::Session(old) => self
+                .editor
+                .as_ref()
+                .filter(|e| {
+                    e.session.id() == old.session && !e.session.data.needs_review && !e.session.data.pages.is_empty()
+                })
+                .map(|e| Source::Session(e.pages())),
+            other => Some(other),
+        }
+    }
+
+    pub(super) fn start_print(&mut self, source: Source, c: &Ctx) {
+        let Some(source) = self.current_source(source) else {
+            return self.fail(t("error-not-found"));
+        };
+        let Some(printer) = self.settings.printer.as_ref().and_then(Paired::printer) else {
+            return self.fail(t("error-unreachable"));
+        };
+        if self.job.is_some() || self.scanning.is_some() {
+            return;
+        }
+        self.notice = None;
+        let cancel = CancelToken::new();
+        self.job = Some(PrintJob::new(cancel.clone()));
+        let s = PrintSettings {
+            paper: paper(),
+            colour: self.print.colour,
+            duplex: self.print.duplex,
+            high_quality: self.print.best,
+        };
+        let (copies, password, progress) = (
+            self.print.copies.clamp(1, 99),
+            self.print.password.clone(),
+            c.completion(),
+        );
+        c.spawn_background(move |_| {
+            Msg::Printed(raster(&source, &password, s, &cancel).and_then(|r| {
+                print(printer, &r, copies, &cancel, |s| {
+                    let _ = progress.clone().complete(Msg::PrintProgress(s));
+                })
+            }))
+        });
+    }
+
+    /// Progress of the running print job
+    pub(super) fn job_view(&self, k: &ViewContext<Self>) -> Option<View> {
+        let j = self.job.as_ref()?;
+        let state = match j.state {
+            _ if j.stopping => t("print-stopping"),
+            None => t("print-preparing"),
+            Some(JobState::Stopped) => t("print-stopped"),
+            Some(JobState::Waiting) => t("print-waiting"),
+            _ => t("print-running"),
+        };
+        Some(
+            row((
+                ProgressRing::new().is_active(true).width(20.0).height(20.0),
+                text(state).vertical_alignment(VerticalAlignment::Center),
+                Button::new()
+                    .content(t("cancel"))
+                    .is_enabled(!j.stopping)
+                    .on_click(k.callback(|()| Msg::CancelPrint)),
+            ))
+            .into(),
+        )
+    }
+
+    pub(super) fn print_page(&self, k: &ViewContext<Self>) -> View {
+        let f = &self.print;
+        let set = |apply: fn(&mut Form, bool)| {
+            k.callback(move |on: bool| Msg::PrintForm(Box::new(move |f: &mut Form| apply(f, on))))
+        };
+        let source = match &f.source {
+            Some(Source::File(p)) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            Some(Source::Session(s)) => format!(
+                "{}  {}",
+                self.editor
+                    .as_ref()
+                    .map(|e| e.session.data.name.as_str())
+                    .unwrap_or_default(),
+                tf("print-session", &[("n", &s.pages.len().to_string())])
+            ),
+            _ => t("print-choose").into(),
+        };
+        let free = self.job.is_none() && self.scanning.is_none() && self.settings.printer.is_some();
+        let names = [
+            (What::Document, "\u{e749}", t("print-document")),
+            (What::Copy, art::COPY, t("copy")),
+            (What::Card, "\u{e8d4}", t("copy-card")),
+        ];
+        let tabs = SelectorBar::new()
+            .items(
+                names
+                    .iter()
+                    .map(|(what, glyph, name)| {
+                        SelectorBarItem::new()
+                            .text(name)
+                            .icon(if *glyph == art::COPY {
+                                Icon::path(*glyph)
+                            } else {
+                                Icon::font(*glyph)
+                            })
+                            .is_selected(f.what == *what)
+                            .into()
+                    })
+                    .collect::<Vec<View>>(),
+            )
+            .on_selected_text_changed(k.callback(move |name: Option<std::rc::Rc<str>>| {
+                let what = names.iter().find(|n| Some(n.2) == name.as_deref()).map(|n| n.0);
+                Msg::PrintForm(Box::new(move |f: &mut Form| f.what = what.unwrap_or(f.what)))
+            }));
+        let mut v: Vec<View> = Vec::new();
+        v.push(
+            match f.what {
+                What::Document => card(
+                    "\u{e8a5}",
+                    t("file"),
+                    &source,
+                    Button::new()
+                        .content(t("choose"))
+                        .on_click(k.callback(|()| Msg::Pick(Pick::Printable))),
+                ),
+                What::Copy => card("\u{e8fe}", t("copy-place"), t("copy-text"), Border::new()),
+                What::Card => card("\u{e8fe}", t("card-place"), t("card-text"), Border::new()),
+            }
+            .into(),
+        );
+        if f.what == What::Document && matches!(f.source, Some(Source::File(_))) {
+            v.push(
+                PasswordBox::new()
+                    .header(t("print-password"))
+                    .password(&f.password)
+                    .on_password_changed(k.callback(|s: std::rc::Rc<str>| {
+                        let s = s.to_string();
+                        Msg::PrintForm(Box::new(move |f: &mut Form| f.password = s))
+                    }))
+                    .into(),
+            );
+        }
+        v.push(
+            group(vec![
+                line(
+                    art::COPY,
+                    t("copies"),
+                    "",
+                    NumberBox::new()
+                        .automation_name(t("copies"))
+                        .minimum(1.0)
+                        .maximum(99.0)
+                        .small_change(1.0)
+                        .value(f64::from(f.copies))
+                        .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+                        .on_value_changed(k.callback(|n: Option<f64>| {
+                            let n = n.filter(|n| n.is_finite()).unwrap_or(1.0).clamp(1.0, 99.0) as u32;
+                            Msg::PrintForm(Box::new(move |f: &mut Form| f.copies = n))
+                        })),
+                ),
+                line(
+                    "\u{e790}",
+                    t("print-colour"),
+                    "",
+                    switch(t("print-colour"), f.colour, set(|f, on| f.colour = on)),
+                ),
+                line(
+                    "\u{e89a}",
+                    t("duplex"),
+                    t("duplex-text"),
+                    switch(t("duplex"), f.duplex, set(|f, on| f.duplex = on)),
+                ),
+                line(
+                    "\u{e734}",
+                    t("print-best"),
+                    t("print-best-text"),
+                    switch(t("print-best"), f.best, set(|f, on| f.best = on)),
+                ),
+            ])
+            .into(),
+        );
+        let width = self.page_width();
+        let action: View = match self.job_view(k) {
+            Some(j) => j,
+            None => match f.what {
+                What::Document => button("\u{e749}", t("print"))
+                    .style(ButtonStyle::Accent)
+                    .min_width(160.0)
+                    .is_enabled(free && f.source.is_some())
+                    .on_click(k.callback(|()| Msg::Print))
+                    .into(),
+                _ if self.scanning.is_some() => self.scan_button("", || Msg::CancelScan, k),
+                what => button(art::COPY, t("copy"))
+                    .style(ButtonStyle::Accent)
+                    .min_width(160.0)
+                    .is_enabled(free)
+                    .on_click(k.callback(move |()| {
+                        Msg::Scan(if what == What::Card {
+                            Purpose::CardFront
+                        } else {
+                            Purpose::Copy
+                        })
+                    }))
+                    .into(),
+            },
+        };
+        let bar = Border::new()
+            .background(ThemeBrush::CardBackground)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .width(width)
+                    .margin(Thickness::xy(0.0, 14.0))
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((
+                        text(self.summary())
+                            .opacity(0.8)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Border::new().content(action).grid_column(1),
+                    )),
+            );
+        Grid::new()
+            .rows([GridLength::STAR, GridLength::Auto])
+            .children((
+                page(
+                    width,
+                    vec![
+                        title(t("tab-print")).into(),
+                        tabs.margin(Thickness::new(-12.0, 0.0, 0.0, 0.0)).into(),
+                        halves(
+                            width,
+                            (1.2, 1.0),
+                            self.sheet_view(),
+                            StackPanel::new().spacing(12.0).children(v),
+                        ),
+                    ],
+                ),
+                bar.grid_row(1),
+            ))
+            .into()
+    }
+
+    /// Number of sheets and colour, next to the button
+    fn summary(&self) -> String {
+        let f = &self.print;
+        let pages = match f.what {
+            What::Document => f.sheet.picture.as_ref().map(|p| p.1),
+            _ => Some(1),
+        };
+        let colour = t(if f.colour { "mode-colour" } else { "mode-grey" });
+        match pages {
+            Some(p) => {
+                let each = if f.duplex { p.div_ceil(2) } else { p };
+                let n = each * f.copies.clamp(1, 99);
+                format!("{} \u{b7} {colour}", tf("sheets", &[("n", &n.to_string())]))
+            }
+            None => colour.into(),
+        }
+    }
+
+    /// The first sheet on a stage, with more sheets behind it for several copies
+    fn sheet_view(&self) -> View {
+        let f = &self.print;
+        let (w, h) = paper().pixels();
+        let high = (self.size.height - 380.0).clamp(260.0, 460.0);
+        let (w, h) = (high * w as f64 / h as f64, high);
+        let behind = (f.copies.clamp(1, 3) - 1) as usize;
+        let mut sheets: Vec<View> = (1..=behind)
+            .rev()
+            .map(|n| {
+                let d = 6.0 * n as f64;
+                Border::new()
+                    .background(Color::rgb(236, 238, 240))
+                    .border_brush(Color::rgb(176, 182, 188))
+                    .border_thickness(1.0)
+                    .width(w)
+                    .height(h)
+                    .translation(d, d)
+                    .into()
+            })
+            .collect();
+        let known = f.sheet.picture.as_ref().filter(|_| f.what == What::Document);
+        let picture = match (known, f.what) {
+            (Some((i, _)), _) => Image::new()
+                .source_data(i.clone())
+                .stretch(Stretch::Fill)
+                .width(w)
+                .height(h),
+            (None, What::Document) => drawing(art::sheet(art::Layout::Empty, f.colour, w, h), w, h),
+            (None, What::Copy) => drawing(art::sheet(art::Layout::Copy, f.colour, w, h), w, h),
+            (None, What::Card) => drawing(art::sheet(art::Layout::Card, f.colour, w, h), w, h),
+        };
+        let caption = match known {
+            Some((_, pages)) => tf("export-progress", &[("n", "1"), ("total", &pages.to_string())]),
+            None if f.what == What::Document => t("print-choose").to_owned(),
+            None => t("sheet-example").to_owned(),
+        };
+        sheets.push(
+            Border::new()
+                .border_brush(Color::rgb(176, 182, 188))
+                .border_thickness(1.0)
+                .content(picture.automation_name(&caption))
+                .into(),
+        );
+        stage(
+            StackPanel::new()
+                .spacing(18.0)
+                .margin(Thickness::new(16.0, 24.0, 16.0, 14.0))
+                .children((
+                    Grid::new()
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .children(sheets),
+                    faint(&caption),
+                )),
+        )
+        .into()
+    }
+}

@@ -1,0 +1,16 @@
+install-title = Install Me.Scan {version}?
+install-text = Scan, print and check the status of your Epson ET-2950. If Me.Scan is open, it will be closed first.
+install = Install
+install-running = Installing Me.Scan…
+remove-title = Remove Me.Scan?
+remove-text = Your scans and settings are kept.
+remove = Remove
+remove-running = Removing Me.Scan…
+removed-title = Me.Scan was removed
+removed-text = Your scans and settings are still in %LOCALAPPDATA%\Me.Scan. Delete that folder if you no longer need them.
+error-title = That did not work
+busy = Me.Scan is still busy. Finish the scan or print job and try again.
+disk-full = There is not enough free space on the drive.
+damaged = The file is incomplete. Download it again.
+failed = Windows prevented a change. Restart the PC and try again.
+needs-windows-11 = Me.Scan needs Windows 11.

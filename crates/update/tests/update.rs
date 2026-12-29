@@ -1,0 +1,158 @@
+//! Updates from a server on this PC, with a key that exists only for this test.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::PathBuf,
+};
+use update::{Error, Installer, Manifest, Source, hex, is_newer, verify};
+
+fn key(n: u8) -> (SigningKey, String) {
+    let k = SigningKey::from_bytes(&[n; 32]);
+    let public = hex(k.verifying_key().as_bytes());
+    (k, public)
+}
+
+fn release(version: &str, setup: &[u8]) -> Manifest {
+    let file = |p: &str| Installer {
+        name: format!("MeScan-{version}-{p}-setup.exe"),
+        size: setup.len() as u64,
+        sha256: hex(&Sha256::digest(setup)),
+    };
+    Manifest {
+        version: version.into(),
+        files: ["x64", "arm64"].map(|p| (p.to_owned(), file(p))).into(),
+    }
+}
+
+fn serve(files: BTreeMap<String, Vec<u8>>) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}/r", server.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut s in server.incoming().flatten() {
+            let mut lines = BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok);
+            let path = lines.next().unwrap_or_default();
+            let path = path.split(' ').nth(1).unwrap_or_default().to_owned();
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+            let _ = match files.get(&path) {
+                Some(d) => write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    d.len()
+                )
+                .and_then(|()| s.write_all(d)),
+                None => write!(s, "HTTP/1.1 404 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            };
+        }
+    });
+    address
+}
+
+fn folder(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("mescan-update-{}-{name}", std::process::id()))
+}
+
+fn server(m: &Manifest, signer: &SigningKey, setup: &[u8]) -> String {
+    let json = serde_json::to_vec(m).unwrap();
+    let signature = hex(&signer.sign(&json).to_bytes());
+    let mut files = BTreeMap::from([
+        ("/r/latest/download/update.json".to_owned(), json),
+        ("/r/latest/download/update.json.sig".to_owned(), signature.into_bytes()),
+    ]);
+    for f in m.files.values() {
+        files.insert(format!("/r/download/v{}/{}", m.version, f.name), setup.to_vec());
+    }
+    serve(files)
+}
+
+#[test]
+fn a_new_release_is_found_and_downloaded() {
+    let (signer, public) = key(7);
+    let setup = vec![42; 300_000];
+    let source = Source::new(&server(&release("1.2.0", &setup), &signer, &setup), &[&public]);
+    assert_eq!(source.check("1.2.0"), Ok(None));
+    assert_eq!(source.check("1.10.0"), Ok(None), "an older release is never offered");
+    let found = source.check("1.1.9").unwrap().unwrap();
+    let folder = folder("good");
+    let ready = source.download(&found, &folder).unwrap();
+    assert_eq!(std::fs::read(&ready.path).unwrap(), setup);
+    assert!(std::fs::write(&ready.path, b"other").is_err(), "locked until it starts");
+    assert!(std::fs::remove_file(&ready.path).is_err());
+    drop(ready);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn wrong_signatures_and_changed_files_are_refused() {
+    let ((signer, public), (_, other)) = (key(7), key(8));
+    let setup = vec![1; 5000];
+    let m = release("2.0.0", &setup);
+    assert_eq!(
+        Source::new(&server(&m, &signer, &setup), &[&other]).check("1.0.0"),
+        Err(Error::Untrusted)
+    );
+    for changed in [vec![2; 5000], vec![1; 4999], vec![1; 5001]] {
+        let source = Source::new(&server(&m, &signer, &changed), &[&other, &public]);
+        let found = source.check("1.0.0").unwrap().unwrap();
+        let folder = folder(&format!("bad-{}-{}", changed.len(), changed[0]));
+        assert_eq!(source.download(&found, &folder).err(), Some(Error::Untrusted));
+        assert!(!folder.exists());
+    }
+}
+
+#[test]
+fn a_signed_list_cannot_name_other_places() {
+    let (signer, public) = key(7);
+    for (version, name) in [
+        ("1.0.0", "..\\a.exe"),
+        ("1.0.0", "a/b.exe"),
+        ("1.0.0", "a.bat"),
+        ("1.0", "a.exe"),
+    ] {
+        let mut m = release(version, b"x");
+        m.files.get_mut("x64").unwrap().name = name.into();
+        let json = serde_json::to_vec(&m).unwrap();
+        let signature = hex(&signer.sign(&json).to_bytes());
+        assert_eq!(
+            verify(&json, &signature, &[&public]),
+            Err(Error::Untrusted),
+            "{version} {name}"
+        );
+    }
+    assert_eq!(verify(b"{}", "", &[&public]), Err(Error::Untrusted));
+}
+
+#[test]
+fn no_release_and_no_network() {
+    let (_, public) = key(7);
+    assert_eq!(
+        Source::new(&serve(BTreeMap::new()), &[&public]).check("1.0.0"),
+        Err(Error::Offline)
+    );
+    assert_eq!(
+        Source::new("http://127.0.0.1:9/r", &[&public]).check("1.0.0"),
+        Err(Error::Offline)
+    );
+    assert_eq!(
+        Source::new("http://example.com/r", &[&public]).check("1.0.0"),
+        Err(Error::Offline)
+    );
+}
+
+#[test]
+fn versions_are_compared_as_numbers() {
+    assert!(is_newer("1.10.0", "1.9.9"));
+    assert!(is_newer("2.0.0", "1.99.99"));
+    for (a, b) in [
+        ("1.0.0", "1.0.0"),
+        ("1.0.0", "1.0.1"),
+        ("1.1.0-beta", "1.0.0"),
+        ("", "1.0.0"),
+        ("+1.1.0", "1.0.0"),
+    ] {
+        assert!(!is_newer(a, b), "{a} {b}");
+    }
+}

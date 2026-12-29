@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+
+# Captures must stay byte for byte as recorded
+/crates/printer/tests/data/** binary
+
+*.png binary
+*.ico binary
+*.jpg binary
+
+/vendor/** linguist-vendored

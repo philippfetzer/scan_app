@@ -1,0 +1,16 @@
+install-title = Installer Me.Scan {version} ?
+install-text = Numérisez, imprimez et consultez l’état de votre Epson ET-2950. Si Me.Scan est ouvert, il sera d’abord fermé.
+install = Installer
+install-running = Installation de Me.Scan…
+remove-title = Supprimer Me.Scan ?
+remove-text = Vos numérisations et paramètres sont conservés.
+remove = Supprimer
+remove-running = Suppression de Me.Scan…
+removed-title = Me.Scan a été supprimé
+removed-text = Vos numérisations et paramètres se trouvent toujours dans %LOCALAPPDATA%\Me.Scan. Supprimez ce dossier si vous n’en avez plus besoin.
+error-title = Cela n’a pas fonctionné
+busy = Me.Scan est encore occupé. Terminez la numérisation ou l’impression, puis réessayez.
+disk-full = L’espace libre sur le lecteur est insuffisant.
+damaged = Le fichier est incomplet. Téléchargez-le à nouveau.
+failed = Windows a empêché une modification. Redémarrez le PC et réessayez.
+needs-windows-11 = Me.Scan nécessite Windows 11.

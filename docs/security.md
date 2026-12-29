@@ -1,0 +1,57 @@
+# Security
+
+What Me.Scan protects, how, and where the limits are. To report a problem see [SECURITY.md](../SECURITY.md).
+
+## Connection to the printer
+
+- During setup the app stores the SHA-256 fingerprint of the printer's certificate. Every connection compares it **before** the first byte is sent.
+- If it does not match, the connection is blocked. There is no "continue anyway". Pairing again is a deliberate step in the settings.
+- Scans and prints never fall back to an unencrypted connection.
+- mDNS and SNMP can be forged. mDNS only suggests addresses, SNMP only delivers values to display. Neither triggers an action.
+- Me.Scan trusts the certificate that answers during setup. Pair the printer in a network you trust.
+
+## Panel button service
+
+- Listens only on the network adapter in the printer's own network, never on a VPN.
+- A button press is only a hint. The scan always comes from the paired printer, after its certificate was checked.
+- At most one scan at a time, with a minimum gap and an hourly limit. Every scan is announced with a notification.
+- At most four connections at a time, each limited to 5 seconds and 64 KB.
+- Me.Scan requests inbound TCP and UDP rules for this executable, port 2968, local subnet and private profiles only. Settings checks the named rules. Rules added by Windows or older releases can differ. Check the effective Windows policy separately.
+
+## Incoming data
+
+- Every reply has a size limit and a total deadline. Image dimensions are checked before decoding.
+- XML is read without external entities and with limited depth. Redirects are not followed.
+- All parsers are fuzzed, see [`examples/fuzz.rs`](../crates/printer/examples/fuzz.rs).
+
+## Documents
+
+- Editable sessions keep the unmodified JPEGs, including removed pages. Protect the session directory and any synchronised target folder accordingly. Deleting a session does not erase exported files.
+- A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact.
+- Recovery or migration of legacy masks requires explicit review before printing or exporting.
+
+- Redacting overwrites the pixels. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear.
+- Password protection uses AES-256 only. Passwords are neither stored nor logged.
+- Logs and notifications contain no document names, text or passwords.
+
+## Installing and updates
+
+- The list of files of a release is signed with an Ed25519 key that is not stored on GitHub. The app knows the public key and a spare one, and installs nothing without a valid signature, size and checksum. See [releasing](releasing.md#updates).
+- The installer asks for administrator rights once. It loads libraries only from the Windows folder, never from the download folder.
+- It checks its whole content before it changes anything. The previous version stays until the new one is complete, and it comes back if a step fails.
+- The app is asked to close and never killed. If it is still scanning, nothing is installed.
+
+## Dependencies
+
+- Versions are pinned in `Cargo.lock`. `cargo deny` checks known vulnerabilities, licences and sources on every pull request and once a week.
+- `vendor/schannel` is not covered by the automatic check, because it is a local copy. It has to be checked by hand before every release.
+
+## Limits
+
+- Malicious software that already runs under your Windows account can read everything the app can read.
+- If your PC is stolen, only Windows device encryption protects the stored pages.
+- The panel button and the nozzle check rely on undocumented behaviour and can stop working after a firmware update.
+
+## Certificate test
+
+The normal test suite starts an isolated Python OpenSSL server with the synthetic certificate. A local probe checks that the Windows client ignores the embedded retrieval address. The server verifies that no application byte was sent. The regular Schannel simulator used to initiate its own certificate lookup and confound that measurement.

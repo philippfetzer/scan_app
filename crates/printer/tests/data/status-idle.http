@@ -1,0 +1,6 @@
+HTTP/1.1 200 OK
+Accept-Range: none
+CONTENT-TYPE: text/xml;charset="utf-8"
+CONTENT-LENGTH: 814
+
+<?xml version="1.0" encoding="UTF-8"?><scan:ScannerStatus xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm"><pwg:Version>2.9</pwg:Version><pwg:State>Idle</pwg:State><scan:Jobs><scan:JobInfo><pwg:JobUuid>aaaaaaaa-0000-0000-0000-000000000002</pwg:JobUuid><pwg:JobUri>/eSCL/ScanJobs/aaaaaaaa-0000-0000-0000-000000000002</pwg:JobUri><scan:Age>165</scan:Age><pwg:ImagesCompleted>1</pwg:ImagesCompleted><pwg:JobState>Canceled</pwg:JobState></scan:JobInfo><scan:JobInfo><pwg:JobUuid>ec99ccdb-2683-48d0-b316-94a38221a97a</pwg:JobUuid><pwg:JobUri>/eSCL/ScanJobs/ec99ccdb-2683-48d0-b316-94a38221a97a</pwg:JobUri><scan:Age>195</scan:Age><pwg:ImagesCompleted>1</pwg:ImagesCompleted><pwg:JobState>Canceled</pwg:JobState></scan:JobInfo></scan:Jobs></scan:ScannerStatus>

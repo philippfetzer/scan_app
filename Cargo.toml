@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/document", "crates/printer", "crates/setup", "crates/update"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# One changed line, see vendor/schannel/CHANGES.md
+[patch.crates-io]
+schannel = { path = "vendor/schannel" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# Optimised, but with overflow checks and debug assertions: for tests and fuzzing
+[profile.checked]
+inherits = "release"
+opt-level = 3
+overflow-checks = true
+debug-assertions = true
+lto = false
+strip = false

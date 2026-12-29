@@ -1,0 +1,16 @@
+install-title = Instalar o Me.Scan {version}?
+install-text = Digitalize, imprima e veja o status da sua Epson ET-2950. Se o Me.Scan estiver aberto, ele será fechado antes.
+install = Instalar
+install-running = Instalando o Me.Scan…
+remove-title = Remover o Me.Scan?
+remove-text = Suas digitalizações e configurações serão mantidas.
+remove = Remover
+remove-running = Removendo o Me.Scan…
+removed-title = O Me.Scan foi removido
+removed-text = Suas digitalizações e configurações continuam em %LOCALAPPDATA%\Me.Scan. Exclua a pasta se não precisar mais delas.
+error-title = Não deu certo
+busy = O Me.Scan ainda está ocupado. Termine a digitalização ou a impressão e tente de novo.
+disk-full = Não há espaço livre suficiente na unidade.
+damaged = O arquivo está incompleto. Baixe-o novamente.
+failed = O Windows impediu uma alteração. Reinicie o PC e tente de novo.
+needs-windows-11 = O Me.Scan precisa do Windows 11.
