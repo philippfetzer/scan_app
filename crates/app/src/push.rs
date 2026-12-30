@@ -63,6 +63,7 @@ fn scan(target: &str) -> Result<String, String> {
         return Ok(format!("ok {id}"));
     }
     let file = || -> document::Result<bool> {
+        files::tidy(&s.target());
         let name = format::file_stamp(page.scanned, page.offset);
         if target == "jpeg" {
             files::save_unique(

@@ -8,7 +8,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 - Printing can be cancelled while pages are still being sent, and the app shows what the printer is doing in the meantime.
 - The licences of all libraries are part of the installation.
-- Me.Scan warns if a device with a different certificate takes the place of the printer that was disconnected. The settings show the beginning of the certificate's fingerprint.
+- The settings show the day of the latest release, and say so if the search for updates has not worked for a long time.
+- Me.Scan warns if a device with a different certificate than the disconnected printer is connected. The settings show the beginning of the certificate's fingerprint.
 
 ### Changed
 
@@ -34,7 +35,7 @@ Scans and documents
 - Deleting a session removes all of it or nothing.
 - A frame or black area that was not confirmed is no longer dropped silently.
 - Black areas leave no trace of what was under them. Before, faint shadows could remain in the pixels around them.
-- A manipulated PDF can no longer fill the memory or end the app, and large pictures need far less memory when printed.
+- A manipulated PDF can no longer fill the memory or end the app when pages are added to it, and large pictures need far less memory when printed.
 - An unexpected fault in the background ends with a message instead of closing the app.
 - Unfinished files that a power failure left in the target folder are removed after a day.
 - Saved JPEGs contain their resolution, and saving works in folders with very long paths.
@@ -68,6 +69,8 @@ Installation and updates
 - Removing also deletes the automatic start of all signed-in users.
 - After an administrator confirmed the installation for somebody else, Me.Scan no longer starts in the wrong account.
 - Clear messages if Me.Scan is open for another user, another installation is running, or a newer version is installed.
+- The installer that was checked is exactly the one that starts, even if somebody redirects its folder in between.
+- The daily search for updates reports a list of releases that fails the security check.
 - An outdated list of releases is reported instead of "This is the latest version".
 
 ## [1.0.0] - 2026-12-30
