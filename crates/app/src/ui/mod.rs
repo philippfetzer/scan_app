@@ -75,6 +75,8 @@ enum Dialog {
     NozzleCheck,
     TurnCard,
     Unpair,
+    /// The device takes the place of the former printer but has another certificate
+    Replace(Paired),
     EnablePanel,
     /// A frame or black box was placed but not confirmed, [`Main::after`] waits for the answer
     Frame,
@@ -370,15 +372,12 @@ impl Main {
                 self.searching = false;
                 match r {
                     Ok(p) => {
-                        self.settings.printer = Some(Paired {
-                            ip: p.printer.ip.to_string(),
-                            uuid: p.printer.uuid,
-                            fingerprint: p.printer.fingerprint.to_string(),
-                            model: p.model,
-                        });
-                        self.save_settings();
-                        shell::start(&["--tray"]);
-                        self.refresh(c);
+                        let p = Paired::from(p);
+                        if self.settings.replaced(&p).is_some() {
+                            self.dialog = Some(Dialog::Replace(p));
+                        } else {
+                            self.connect(p, c);
+                        }
                     }
                     Err(e) => self.fail(i18n::printer_error(&e)),
                 }
@@ -670,6 +669,14 @@ impl Main {
 
     fn fail(&mut self, text: impl Into<String>) {
         self.say(InfoBarSeverity::Error, text, None);
+    }
+
+    fn connect(&mut self, p: Paired, c: &Ctx) {
+        self.say(InfoBarSeverity::Success, tf("pair-done", &[("code", &p.code())]), None);
+        self.settings.printer = Some(p);
+        self.save_settings();
+        shell::start(&["--tray"]);
+        self.refresh(c);
     }
 
     fn refresh(&mut self, c: &Ctx) {
@@ -1028,8 +1035,9 @@ impl Main {
                 }
                 self.inspect_rules(c);
             }
+            Some(Dialog::Replace(p)) if yes => self.connect(p, c),
             Some(Dialog::Unpair) if yes => {
-                self.settings.printer = None;
+                self.settings.disconnect();
                 self.condition = None;
                 self.trouble = None;
                 self.found = None;
@@ -1272,6 +1280,14 @@ impl Main {
                 t("allow"),
             ),
             Some(Dialog::Unpair) => (t("unpair"), t("unpair-text").to_owned(), t("unpair")),
+            Some(Dialog::Replace(p)) => {
+                let old = self.settings.replaced(p).map(Paired::code).unwrap_or_default();
+                (
+                    t("pair-changed"),
+                    tf("pair-changed-text", &[("old", &old), ("new", &p.code())]),
+                    t("pair-connect"),
+                )
+            }
             Some(Dialog::Frame) => {
                 other = t("discard");
                 let cut = self.editor.as_ref().is_some_and(Editor::is_cutting);

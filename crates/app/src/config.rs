@@ -1,5 +1,5 @@
 //! Settings and folders. Contains no document names.
-use printer::{Ports, Printer};
+use printer::{Fingerprint, Ports, Printer, pairing::Pairing};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -38,6 +38,24 @@ impl Paired {
             uuid: self.uuid.clone(),
         })
     }
+
+    /// Beginning of the certificate's fingerprint, for people to compare
+    pub fn code(&self) -> String {
+        self.fingerprint
+            .parse()
+            .map_or_else(|_| "?".into(), |f: Fingerprint| f.short())
+    }
+}
+
+impl From<Pairing> for Paired {
+    fn from(p: Pairing) -> Self {
+        Self {
+            ip: p.printer.ip.to_string(),
+            uuid: p.printer.uuid,
+            fingerprint: p.printer.fingerprint.to_string(),
+            model: p.model,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +71,8 @@ pub enum Profile {
 pub struct Settings {
     revision: u64,
     pub printer: Option<Paired>,
+    /// The printer before the last "Disconnect", see [`Settings::replaced`]
+    former: Option<Paired>,
     /// `None` follows Windows
     pub language: Option<String>,
     pub text_language: Option<String>,
@@ -78,6 +98,7 @@ impl Default for Settings {
         Self {
             revision: 0,
             printer: None,
+            former: None,
             language: None,
             text_language: None,
             folder: None,
@@ -244,6 +265,20 @@ impl Settings {
         Ok(true)
     }
 
+    /// Forgets the printer, except for what it takes to recognise it. Nothing is left for the panel button to do.
+    pub fn disconnect(&mut self) {
+        self.former = self.printer.take().or(self.former.take());
+        self.panel_button = false;
+    }
+
+    /// The former printer, if this device has its identifier or its address but not its certificate. Then the printer
+    /// was reset, or another device takes its place.
+    pub fn replaced(&self, new: &Paired) -> Option<&Paired> {
+        self.former
+            .as_ref()
+            .filter(|old| (old.uuid == new.uuid || old.ip == new.ip) && old.fingerprint != new.fingerprint)
+    }
+
     pub fn update_address(p: &Printer) -> document::Result<bool> {
         Self::modify(&file(), |s, _| {
             let Some(old) = s
@@ -369,6 +404,33 @@ mod tests {
             dpi: 600,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_new_certificate_at_the_former_printer_is_noticed() {
+        let mut s = paired();
+        let old = s.printer.clone().unwrap();
+        assert_eq!(s.replaced(&old), None);
+        s.disconnect();
+        assert!(s.printer.is_none() && !s.panel_button);
+        // A second click changes nothing, and the pin survives in the file
+        s.disconnect();
+        let s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        let new = |ip: &str, uuid: &str, fingerprint: &str| Paired {
+            ip: ip.into(),
+            uuid: uuid.into(),
+            fingerprint: fingerprint.into(),
+            ..old.clone()
+        };
+        assert_eq!(s.replaced(&new("192.0.2.7", "id", "pin")), None, "only a new address");
+        assert_eq!(s.replaced(&new("192.0.2.7", "id", "other")), Some(&old));
+        assert_eq!(s.replaced(&new("192.0.2.1", "another", "other")), Some(&old));
+        assert_eq!(
+            s.replaced(&new("192.0.2.7", "another", "other")),
+            None,
+            "another printer"
+        );
+        assert_eq!(new("", "", &"3f".repeat(32)).code(), "3F3F 3F3F 3F3F 3F3F");
     }
 
     #[test]

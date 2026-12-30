@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     ptr::{null, null_mut},
     sync::{
-        Mutex,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering},
         mpsc::{self, RecvTimeoutError, Sender, SyncSender},
     },
@@ -41,11 +41,64 @@ const RETRY: Duration = Duration::from_secs(20);
 const MOST: Duration = Duration::from_secs(300);
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-static NOTICE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+static NOTICES: Mutex<Notices> = Mutex::new(Notices::new());
 static TIP: Mutex<String> = Mutex::new(String::new());
-/// What a click on the notice opens
-static CONTEXT: Mutex<String> = Mutex::new(String::new());
 static EVENTS: Mutex<Option<Sender<Event>>> = Mutex::new(None);
+
+/// A notice about a scan stays for this long before one about a discarded button press may replace it
+const STAYS: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum About {
+    Scan,
+    /// A button press that was too fast. Other devices can cause it as well, so it never hides a scan.
+    Discarded,
+    Other,
+}
+
+/// Windows shows one notice at a time.
+struct Notices {
+    title: String,
+    text: String,
+    /// What a click on the notice opens
+    context: String,
+    scanning: bool,
+    /// Last notice about a scan
+    scan: Option<Instant>,
+}
+
+impl Notices {
+    const fn new() -> Self {
+        Self {
+            title: String::new(),
+            text: String::new(),
+            context: String::new(),
+            scanning: false,
+            scan: None,
+        }
+    }
+
+    /// `false` if the notice has to give way.
+    fn put(&mut self, about: About, title: &str, text: &str, context: &str, now: Instant) -> bool {
+        match about {
+            About::Scan => self.scan = Some(now),
+            About::Discarded if self.scanning || self.scan.is_some_and(|t| now.duration_since(t) < STAYS) => {
+                return false;
+            }
+            _ => {}
+        }
+        (self.title, self.text) = (title.into(), text.into());
+        // The notice of the last scan can still be clicked in the notification centre
+        if about != About::Discarded {
+            self.context = context.into();
+        }
+        true
+    }
+}
+
+fn notices() -> MutexGuard<'static, Notices> {
+    NOTICES.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 enum Event {
     /// Network, settings or power state changed
@@ -160,7 +213,7 @@ unsafe extern "system" fn window_procedure(w: HWND, m: u32, a: WPARAM, b: LPARAM
                 NIN_SELECT | 0x401 => shell::start(&["--panel"]),
                 WM_CONTEXTMENU => menu(w, i32::from((a & 0xffff) as i16), i32::from((a >> 16 & 0xffff) as i16)),
                 NIN_BALLOONUSERCLICK => {
-                    let c = CONTEXT.lock().map(|c| c.clone()).unwrap_or_default();
+                    let c = notices().context.clone();
                     shell::start(&[&c]);
                 }
                 _ => {}
@@ -171,12 +224,13 @@ unsafe extern "system" fn window_procedure(w: HWND, m: u32, a: WPARAM, b: LPARAM
                 d.uFlags = NIF_INFO;
                 d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
                 d.hBalloonIcon = LoadIconW(GetModuleHandleW(null()), std::ptr::without_provenance(1));
-                if let Ok(mut n) = NOTICE.lock()
-                    && !n.0.is_empty()
-                {
-                    fill(&mut d.szInfoTitle, &n.0);
-                    fill(&mut d.szInfo, &n.1);
-                    n.0.clear();
+                let title = {
+                    let mut n = notices();
+                    fill(&mut d.szInfo, &n.text);
+                    std::mem::take(&mut n.title)
+                };
+                if !title.is_empty() {
+                    fill(&mut d.szInfoTitle, &title);
                     Shell_NotifyIconW(NIM_MODIFY, &raw const d);
                 }
             }
@@ -205,12 +259,10 @@ fn post(window: usize) {
     unsafe { PostMessageW(window as HWND, WM_NOTICE, 0, 0) };
 }
 
-fn notify(window: usize, title: &str, text: &str, context: &str) {
-    if let (Ok(mut n), Ok(mut c)) = (NOTICE.lock(), CONTEXT.lock()) {
-        *n = (title.into(), text.into());
-        *c = context.into();
+fn notify(window: usize, about: About, title: &str, text: &str, context: &str) {
+    if notices().put(about, title, text, context, Instant::now()) {
+        post(window);
     }
-    post(window);
 }
 
 unsafe extern "system" fn network_changed(
@@ -307,10 +359,12 @@ impl Keeper {
                             tell(Event::Poll);
                         });
                         if scan.is_err() {
-                            notify(window, t("push-failed"), t("error-system"), "");
+                            notify(window, About::Scan, t("push-failed"), t("error-system"), "");
                         }
                     }
-                    PushEvent::Discarded(_) => notify(window, t("push-title"), t("push-discarded"), ""),
+                    PushEvent::Discarded(_) => {
+                        notify(window, About::Discarded, t("push-title"), t("push-discarded"), "")
+                    }
                     PushEvent::Stopped => tell(Event::Changed),
                 }
             }
@@ -355,6 +409,7 @@ impl Keeper {
             {
                 notify(
                     self.window,
+                    About::Other,
                     &tf("update-available", &[("version", &version)]),
                     t("update-text"),
                     "settings",
@@ -430,7 +485,13 @@ impl Keeper {
                 config::log(&format!("panel button: {e}"));
                 if e == Error::PortInUse && !self.port_reported {
                     self.port_reported = true;
-                    notify(self.window, t("push-not-ready"), t("error-port"), "settings");
+                    notify(
+                        self.window,
+                        About::Other,
+                        t("push-not-ready"),
+                        t("error-port"),
+                        "settings",
+                    );
                 }
                 false
             }
@@ -458,7 +519,7 @@ impl Keeper {
             } else {
                 worse.iter().map(|p| p.2.as_str()).collect::<Vec<_>>().join("\n")
             };
-            notify(self.window, t("warning-title"), &all, "device");
+            notify(self.window, About::Other, t("warning-title"), &all, "device");
         }
         let now = still_known(&self.known, &found, &c);
         if now != self.known {
@@ -532,24 +593,27 @@ fn problems(c: &Condition) -> Vec<(String, u8, String)> {
 }
 
 fn pressed(window: usize, target: Target) {
+    let notify = |title, text, context: &str| notify(window, About::Scan, title, text, context);
+    notices().scanning = true;
     let kind = match target {
         Target::Jpeg => "jpeg",
         Target::Pdf => "pdf",
         Target::Preview => "preview",
     };
     config::log(&format!("button pressed: {kind}"));
-    notify(window, t("push-title"), t("push-running"), "");
+    notify(t("push-title"), t("push-running"), "");
     let line = shell::run_task(&["--push", kind]).unwrap_or_default();
     config::log(line.split(' ').next().unwrap_or_default());
     match line.split_once(' ') {
         Some(("ok", id)) if target == Target::Preview => shell::start(&["session", id]),
-        Some(("ok", id)) => notify(window, t("push-saved"), t("push-saved-text"), &format!("session:{id}")),
-        Some(("empty", id)) => notify(window, t("push-kept"), t("no-text"), &format!("session:{id}")),
-        Some(("language", id)) => notify(window, t("push-kept"), t("error-recognition"), &format!("session:{id}")),
-        Some(("kept", id)) => notify(window, t("push-kept"), t("push-kept-text"), &format!("session:{id}")),
-        Some(("error", text)) => notify(window, t("push-failed"), text, ""),
-        _ => notify(window, t("push-failed"), t("error-system"), ""),
+        Some(("ok", id)) => notify(t("push-saved"), t("push-saved-text"), &format!("session:{id}")),
+        Some(("empty", id)) => notify(t("push-kept"), t("no-text"), &format!("session:{id}")),
+        Some(("language", id)) => notify(t("push-kept"), t("error-recognition"), &format!("session:{id}")),
+        Some(("kept", id)) => notify(t("push-kept"), t("push-kept-text"), &format!("session:{id}")),
+        Some(("error", text)) => notify(t("push-failed"), text, ""),
+        _ => notify(t("push-failed"), t("error-system"), ""),
     }
+    notices().scanning = false;
 }
 
 #[cfg(test)]
@@ -584,6 +648,22 @@ mod tests {
         assert!(check(&known, &condition(Some(90), MaintenanceBox::Good)).is_empty());
         let worse = check(&known, &condition(Some(3), MaintenanceBox::Unknown));
         assert_eq!(worse.into_values().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn a_discarded_press_never_hides_a_scan() {
+        let (mut n, s) = (Notices::new(), Instant::now());
+        let after = |i| s + Duration::from_secs(i);
+        assert!(n.put(About::Discarded, "fast", "", "", s));
+        n.scanning = true;
+        assert!(n.put(About::Scan, "running", "", "", s));
+        assert!(!n.put(About::Discarded, "fast", "", "", after(100)));
+        assert!(n.put(About::Scan, "saved", "", "session:1", after(101)));
+        n.scanning = false;
+        assert!(!n.put(About::Discarded, "fast", "", "", after(130)));
+        assert_eq!((n.title.as_str(), n.context.as_str()), ("saved", "session:1"));
+        assert!(n.put(About::Discarded, "fast", "", "", after(131)));
+        assert_eq!((n.title.as_str(), n.context.as_str()), ("fast", "session:1"));
     }
 
     #[test]

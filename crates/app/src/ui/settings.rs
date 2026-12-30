@@ -153,7 +153,7 @@ impl Main {
                 vec![line(
                     "\u{e749}",
                     &p.model,
-                    &p.ip,
+                    &format!("{}\n{}", p.ip, tf("certificate", &[("code", &p.code())])),
                     Button::new()
                         .content(t("unpair"))
                         .is_enabled(self.job.is_none() && self.scanning.is_none() && self.print.card.is_none())

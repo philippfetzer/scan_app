@@ -140,6 +140,10 @@ impl Main {
         if let Some(found) = &self.found {
             if found.is_empty() {
                 v.push(text(t("pair-none")).into());
+            } else if found.len() >= printer::discovery::MAX_FOUND {
+                v.push(text(t("pair-full")).into());
+            } else if found.len() > 1 {
+                v.push(text(t("pair-several")).into());
             }
             for s in found {
                 let ip = s.ip;
