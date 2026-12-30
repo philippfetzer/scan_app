@@ -7,15 +7,20 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 - During setup the app stores the SHA-256 fingerprint of the printer's certificate. Every connection compares it **before** the first byte is sent.
 - If it does not match, the connection is blocked. There is no "continue anyway". Pairing again is a deliberate step in the settings.
 - Scans and prints never fall back to an unencrypted connection.
-- mDNS and SNMP can be forged. mDNS only suggests addresses, SNMP only delivers values to display. Neither triggers an action.
-- Me.Scan trusts the certificate that answers during setup and does not show its fingerprint. Pair the printer in a network you trust.
+- mDNS and SNMP can be forged. mDNS only suggests addresses, and only those in the PC's own networks count. A search asks up to 16 of them at the same time, so silent devices can delay it but not easily hide the printer. SNMP only delivers values to display. Every question carries a random number, so only somebody who can read along can forge the answer.
+- Me.Scan trusts the certificate that answers during setup. Pair the printer in a network you trust. The search says so if several printers or unusually many devices answer. The settings show the beginning of the fingerprint.
+- "Disconnect" keeps the fingerprint of the printer. If a device with another certificate is connected later, Me.Scan shows both and asks first, whatever address and identifier the device claims. Somebody who really has a new printer sees this question once.
+- While the panel button is switched on and the printer does not answer, the tray looks for it in every network the PC joins: it asks for scanners via mDNS and tries an encrypted connection to the stored address, every 20 seconds at first and every 5 minutes later. Others in that network can see that somebody is looking for a scanner, but no name, identifier or document.
 
 ## Panel button service
 
 - Listens only on the network adapter in the printer's own network, never on an adapter that Windows reports as a VPN. Some VPN programs look like an ordinary network card. Even then the printer first has to prove itself with its certificate.
 - A button press is only a hint. The scan always comes from the paired printer, after its certificate was checked.
-- At most one scan at a time, with a minimum gap and an hourly limit. Every scan is announced with a notification.
-- At most four connections at a time, each limited to 5 seconds and 64 KB.
+- The printer does not prove itself when it reports a button press. Somebody who takes over its address in the network can therefore start a scan of whatever lies on the glass. The page is stored on this PC and not sent to anybody.
+- At most one scan at a time and at least 10 seconds apart, 30 in a row and after that one per minute. If somebody uses this up with forged presses, the button works again a minute after they stop.
+- Every scan is announced with a notification. Discarded presses are reported at most every 30 seconds and never in place of a notification about a scan.
+- At most four connections at a time, each limited to 5 seconds and 64 KB. A new one ends the oldest.
+- "Disconnect" also switches the panel button off. The firewall rule stays until it is deleted in the settings, because that needs administrator rights.
 - Me.Scan requests inbound TCP and UDP rules for this executable, port 2968, local subnet and private profiles only. Settings checks the named rules. Rules added by Windows or older releases can differ. Check the effective Windows policy separately.
 
 ## Incoming data

@@ -18,10 +18,9 @@ use windows_sys::Win32::NetworkManagement::{
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
 const MDNS: (Ipv4Addr, u16) = (Ipv4Addr::new(224, 0, 0, 251), 5353);
-/// No home has more devices of this kind. Protects against a flood of forged replies.
-const MAX_SUGGESTIONS: usize = 32;
-/// More than a home network has addresses, so forged senders cannot push out a wanted printer either
-const MAX_FOUND: usize = 256;
+/// More than a home network has addresses, so forged senders cannot push out the printer. A list of this length is
+/// full, and the printer may be missing.
+pub const MAX_FOUND: usize = 256;
 /// A name in a real reply needs one or two pointers
 const MAX_POINTERS: usize = 16;
 
@@ -43,19 +42,17 @@ pub fn find(uuid: &str, duration: Duration, cancel: &CancelToken) -> Result<Vec<
 }
 
 fn search(wanted: Option<&str>, duration: Duration, cancel: &CancelToken) -> Result<Vec<Suggestion>> {
-    let sockets: Vec<UdpSocket> = own_networks()
-        .map_err(|e| Error::System(e.to_string()))?
-        .into_iter()
-        .filter_map(|n| open(n.ip).ok())
-        .collect();
+    let networks = own_networks().map_err(|e| Error::System(e.to_string()))?;
+    let sockets: Vec<UdpSocket> = networks.iter().filter_map(|n| open(n.ip).ok()).collect();
     if sockets.is_empty() {
         return Err(Error::Unreachable);
     }
-    collect(&sockets, MDNS.into(), wanted, duration, cancel)
+    collect(&sockets, &networks, MDNS.into(), wanted, duration, cancel)
 }
 
 fn collect(
     sockets: &[UdpSocket],
+    networks: &[Network],
     target: SocketAddr,
     wanted: Option<&str>,
     duration: Duration,
@@ -68,7 +65,6 @@ fn collect(
     let start = Instant::now();
     // One entry per address, so a single device cannot fill the list with invented identifiers
     let (mut sent, mut out) = (0, BTreeMap::new());
-    let most = if wanted.is_some() { MAX_FOUND } else { MAX_SUGGESTIONS };
     let mut p = [0u8; 9000];
     while start.elapsed() < duration {
         // Ask twice, UDP packets get lost
@@ -85,7 +81,9 @@ fn collect(
                 };
                 quiet = false;
                 if let Some(v) = parse_reply(p.get(..n).unwrap_or_default(), *from.ip())
-                    .filter(|v| wanted.is_none_or(|w| v.uuid == w) && out.len() < most)
+                    // mDNS stays in the own network, so any other sender is forged
+                    .filter(|v| networks.iter().any(|n| n.contains(v.ip)))
+                    .filter(|v| wanted.is_none_or(|w| v.uuid == w) && out.len() < MAX_FOUND)
                 {
                     out.insert(v.ip, v);
                 }
@@ -287,6 +285,11 @@ mod tests {
         b
     }
 
+    const HOME: Network = Network {
+        ip: Ipv4Addr::LOCALHOST,
+        prefix: 16,
+    };
+
     fn socket(ip: Ipv4Addr) -> UdpSocket {
         let s = UdpSocket::bind((ip, 0)).unwrap();
         s.set_nonblocking(true).unwrap();
@@ -300,7 +303,15 @@ mod tests {
             UdpSocket::bind((*from, 0)).unwrap().send_to(b, target).unwrap();
         }
         // Asks itself, that packet is ignored
-        collect(&[s], target, wanted, Duration::from_millis(300), &CancelToken::new()).unwrap()
+        collect(
+            &[s],
+            &[HOME],
+            target,
+            wanted,
+            Duration::from_millis(300),
+            &CancelToken::new(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -311,12 +322,14 @@ mod tests {
             .collect();
         packets.push((printer, reply(printer, UUID)));
         assert!(search(&packets, None).iter().any(|v| v.ip == printer));
-        // Many forged addresses with other identifiers
-        let mut packets: Vec<_> = (10..50)
-            .map(|i| Ipv4Addr::new(127, 0, 1, i))
+        // Many forged addresses with other identifiers, also from outside
+        let mut packets: Vec<_> = (1..=60)
+            .map(|i| Ipv4Addr::new(127, u8::from(i > 40), 1, i))
             .map(|ip| (ip, reply(ip, "99999999-1111-2222-3333-444444444444")))
             .collect();
         packets.push((printer, reply(printer, UUID)));
+        let all = search(&packets, None);
+        assert!(all.len() == 41 && all.iter().any(|v| v.ip == printer));
         assert_eq!(
             search(&packets, Some(UUID)).iter().map(|v| v.ip).collect::<Vec<_>>(),
             [printer]
@@ -348,7 +361,15 @@ mod tests {
                 });
             }
             let start = Instant::now();
-            collect(&[s], target, None, Duration::from_millis(300), &CancelToken::new()).unwrap();
+            collect(
+                &[s],
+                &[HOME],
+                target,
+                None,
+                Duration::from_millis(300),
+                &CancelToken::new(),
+            )
+            .unwrap();
             done.store(true, Ordering::SeqCst);
             start.elapsed()
         });

@@ -83,7 +83,7 @@ Rules of the crate:
 - A scan job is always closed again, whether it succeeds, fails, is cancelled or panics. The app stores the address of the job before the image is fetched, so it can close the job after a crash.
 - An image is only handed over once it was decoded completely and matches the job. The crate always fetches JPEG, because a truncated JPEG can be detected. PDFs are created from the checked image.
 - A print job is created empty, so its number is known before the pages are sent. Cancelling stops the transfer and the job, and success is only reported once the printer confirms it. If the state stays unclear, the crate reports `ReplyLost` and never sends a job again.
-- Only button presses go through a throttle: one scan at a time, a minimum gap and an hourly limit.
+- Only button presses go through a throttle: one scan at a time, a minimum gap and a budget that refills.
 
 `vendor/schannel` is a copy of the `schannel` crate with one change, explained in [CHANGES.md](../vendor/schannel/CHANGES.md).
 

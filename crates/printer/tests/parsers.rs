@@ -41,6 +41,24 @@ fn mdns_capture() {
 }
 
 #[test]
+fn texts_of_the_printer_stay_on_one_line() {
+    let mut b = vec![2, 0, 0, 0, 0, 0, 0, 1, 4];
+    for i in 0..100u8 {
+        let value = [b"media\r\n1767000000000 forged\x1b[2J".to_vec(), vec![b'x'; 300]].concat();
+        let name: &[u8] = if i == 0 { b"printer-state-reasons" } else { b"" };
+        b.push(0x44);
+        b.extend((name.len() as u16).to_be_bytes());
+        b.extend(name);
+        b.extend((value.len() as u16).to_be_bytes());
+        b.extend(value);
+    }
+    b.push(3);
+    let reasons = ipp::parse(&b).unwrap().texts("printer-state-reasons");
+    assert_eq!(reasons.len(), 32);
+    assert!(reasons[0].starts_with("media1767000000000 forged[2Jxxx") && reasons[0].len() == 128);
+}
+
+#[test]
 fn maintenance_box() {
     assert_eq!(snmp::interpret(SNMP), MaintenanceBox::Good);
     let i = SNMP.windows(4).position(|w| w == [0x37, 3, 2, 0]).unwrap();
@@ -148,6 +166,7 @@ fn ipp_lies_about_lengths() {
 fn fingerprint_text() {
     let t = "00ff".repeat(16);
     assert_eq!(t.parse::<Fingerprint>().unwrap().to_string(), t);
+    assert_eq!(t.parse::<Fingerprint>().unwrap().short(), "00FF 00FF 00FF 00FF");
     for bad in [
         "",
         "zz",
