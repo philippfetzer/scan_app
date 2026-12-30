@@ -6,6 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Beginning of the names of files that are not finished yet
+const STAGED: &str = "~mescan-";
+
+/// Whether this is the name of a file that was being written when the app or the PC stopped
+pub(crate) fn is_staged(name: &str) -> bool {
+    name.starts_with(STAGED) && name.ends_with(".part")
+}
+
 /// Writes a new file and forces it to disk. Fails if the file already exists.
 pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -33,7 +41,7 @@ fn stage(folder: &Path, data: &[u8]) -> Result<Pending> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..1024 {
         let path = folder.join(format!(
-            "~mescan-{}-{}.part",
+            "{STAGED}{}-{}.part",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -58,13 +66,28 @@ pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Windows rename replaces its destination. MoveFileW instead fails on collision.
-fn publish(tmp: &Path, path: &Path) -> std::io::Result<()> {
+/// Path for Windows itself, with the prefix that allows more than 260 characters. The standard library does the same.
+fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let (a, b) = (wide(tmp), wide(path));
+    let text = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
+    let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    let (prefix, rest) = if full.starts_with(&text(r"\\?\")) || full.starts_with(&text(r"\\.\")) {
+        ("", full.as_slice())
+    } else if let Some(share) = full.strip_prefix(text(r"\\").as_slice()) {
+        (r"\\?\UNC\", share)
+    } else {
+        (r"\\?\", full.as_slice())
+    };
+    Ok(prefix.encode_utf16().chain(rest.iter().copied()).chain([0]).collect())
+}
+
+/// Gives a finished file its name and waits until that is on the disk as well. Fails if the name is taken, while the
+/// rename of the standard library replaces the other file.
+pub(crate) fn publish(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let (a, b) = (wide(tmp)?, wide(path)?);
     // SAFETY: both UTF-16 paths are terminated and live through the call.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -147,8 +170,7 @@ pub fn clean_name(text: &str) -> String {
 
 /// Bytes still free for this user on the drive that holds the folder.
 pub fn free_space(folder: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let path = wide(folder).ok()?;
     let mut free = 0u64;
     // SAFETY: `path` ends with a zero, `free` is valid for writing.
     let ok = unsafe {
@@ -211,6 +233,22 @@ mod tests {
         }
         assert_eq!(clean_name("Rechnung 2026-12-29"), "Rechnung 2026-12-29");
         assert_eq!(clean_name("con"), "Scan con");
+    }
+
+    #[test]
+    fn long_paths_work() {
+        let base = std::env::temp_dir().join(format!("mescan-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut d = base.clone();
+        while d.as_os_str().len() < 200 {
+            d.push("Documents of a company with a long name");
+        }
+        let path = save_unique(&d, &"n".repeat(120), "pdf", b"1").unwrap();
+        assert!(path.as_os_str().len() > 300);
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+        assert_ne!(save_unique(&d, &"n".repeat(120), "pdf", b"2").unwrap(), path);
+        assert!(free_space(&d).is_some());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

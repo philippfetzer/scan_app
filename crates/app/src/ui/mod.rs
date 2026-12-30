@@ -434,7 +434,13 @@ impl Main {
                 let Some(e) = self.editor.as_mut().filter(|e| here && e.tick_id == id) else {
                     return;
                 };
-                if e.last_is_blank() {
+                // The last page has to be examined before the next one
+                if e.countdown == Some(1)
+                    && let Err(x) = e.flush()
+                {
+                    e.stop_timer();
+                    self.fail(i18n::document_error(&x));
+                } else if e.last_is_blank() {
                     // Nobody has placed a new page, or all of them are done
                     e.stop_timer();
                     self.say(InfoBarSeverity::Informational, t("hands-free-blank"), None);
@@ -857,7 +863,7 @@ impl Main {
         } else {
             (self.settings.dpi, self.settings.colour)
         };
-        let mut target = editor::Target {
+        let target = editor::Target {
             purpose,
             session: self.editor.as_ref().map(|e| e.session.id()),
             page: self
@@ -868,7 +874,6 @@ impl Main {
                 .map(|p| p.id.clone()),
             dpi,
             wish: crate::correct::Wish::of(&self.settings),
-            analysis: None,
         };
         c.spawn_background(move |_| {
             let area = if crate::format::letter_paper() {
@@ -879,10 +884,6 @@ impl Main {
             let result = machine::scan(dpi, colour, area, false, &cancel, |p| {
                 let _ = progress.clone().complete(Msg::Phase(p));
             });
-            if !copy && let Ok(scan) = &result {
-                // Retain the checked scan even if analysis fails.
-                let _ = target.analyse(&scan.jpeg);
-            }
             Msg::Scanned(target, result)
         });
     }
@@ -944,9 +945,6 @@ impl Main {
             return;
         };
         let r = (|| {
-            if target.analysis.is_none() {
-                target.analyse(&scan.jpeg)?;
-            }
             self.invalidate_print();
             if self.editor.is_none() && target.session.is_none() {
                 let store = self.store.clone().ok_or(document::Error::NoAccess)?;

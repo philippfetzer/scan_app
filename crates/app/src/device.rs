@@ -16,7 +16,7 @@ pub fn paired() -> Result<Printer> {
 
 /// Runs an action with the paired printer. If it does not answer, the action runs once more,
 /// at its new address if it has one.
-/// Safe only because both errors guarantee that nothing was sent.
+/// Safe only because both errors guarantee that no scan and no print has started.
 pub fn with_printer<T>(cancel: &CancelToken, action: impl FnMut(&Printer) -> Result<T>) -> Result<T> {
     with_device(&paired()?, cancel, action)
 }
@@ -77,6 +77,7 @@ fn job_file() -> PathBuf {
 }
 
 /// Scans one page. The job's address is on disk before the image is fetched, see [`close_forgotten_jobs`].
+/// `Ok` is always a complete page, even if `cancel` was triggered at the last moment, see [`escl::scan`].
 pub fn scan(
     dpi: u32,
     colour: bool,

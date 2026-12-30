@@ -6,7 +6,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// No case ever contains document content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Off, asleep, wrong address or no network.
+    /// Off, asleep, wrong address, no network, or no device with encryption. Nothing was sent.
     Unreachable,
     /// A different device than the paired one answered. Nothing was sent.
     UnknownCertificate {

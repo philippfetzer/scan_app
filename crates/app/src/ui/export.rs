@@ -232,7 +232,7 @@ impl Main {
                     let mut last = folder.clone();
                     for (n, p) in set.pages.iter().enumerate() {
                         step(n + 1)?;
-                        let picture = out::picture(&set.original(p)?, &p.steps, false)?;
+                        let picture = out::picture(&set.original(p)?, &p.steps, p.dpi, false)?;
                         let stem = if set.pages.len() == 1 {
                             name.clone()
                         } else {

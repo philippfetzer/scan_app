@@ -20,6 +20,10 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 const MDNS: (Ipv4Addr, u16) = (Ipv4Addr::new(224, 0, 0, 251), 5353);
 /// No home has more devices of this kind. Protects against a flood of forged replies.
 const MAX_SUGGESTIONS: usize = 32;
+/// More than a home network has addresses, so forged senders cannot push out a wanted printer either
+const MAX_FOUND: usize = 256;
+/// A name in a real reply needs one or two pointers
+const MAX_POINTERS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
@@ -30,6 +34,15 @@ pub struct Suggestion {
 
 /// Asks for encrypted eSCL scanners on all active adapters and returns the ET-2950 among them.
 pub fn discover(duration: Duration, cancel: &CancelToken) -> Result<Vec<Suggestion>> {
+    search(None, duration, cancel)
+}
+
+/// Returns only addresses that claim to be the printer with this identifier. No other device can crowd it out.
+pub fn find(uuid: &str, duration: Duration, cancel: &CancelToken) -> Result<Vec<Suggestion>> {
+    search(Some(uuid), duration, cancel)
+}
+
+fn search(wanted: Option<&str>, duration: Duration, cancel: &CancelToken) -> Result<Vec<Suggestion>> {
     let sockets: Vec<UdpSocket> = own_networks()
         .map_err(|e| Error::System(e.to_string()))?
         .into_iter()
@@ -38,28 +51,51 @@ pub fn discover(duration: Duration, cancel: &CancelToken) -> Result<Vec<Suggesti
     if sockets.is_empty() {
         return Err(Error::Unreachable);
     }
+    collect(&sockets, MDNS.into(), wanted, duration, cancel)
+}
+
+fn collect(
+    sockets: &[UdpSocket],
+    target: SocketAddr,
+    wanted: Option<&str>,
+    duration: Duration,
+    cancel: &CancelToken,
+) -> Result<Vec<Suggestion>> {
     let mut query = b"\0\0\0\0\0\x01\0\0\0\0\0\0".to_vec();
     query.extend(b"\x07_uscans\x04_tcp\x05local\0\0\x0c\x80\x01");
+    // Later than the end of the loop, so that only cancelling ends the search with an error
     let deadline = Deadline::new(duration + Duration::from_secs(1), cancel);
     let start = Instant::now();
+    // One entry per address, so a single device cannot fill the list with invented identifiers
     let (mut sent, mut out) = (0, BTreeMap::new());
+    let most = if wanted.is_some() { MAX_FOUND } else { MAX_SUGGESTIONS };
     let mut p = [0u8; 9000];
     while start.elapsed() < duration {
         // Ask twice, UDP packets get lost
         if start.elapsed() >= Duration::from_secs(1) * sent && sent < 2 {
-            sockets.iter().for_each(|s| drop(s.send_to(&query, MDNS)));
+            sockets.iter().for_each(|s| drop(s.send_to(&query, target)));
             sent += 1;
         }
-        for s in &sockets {
-            while let Ok((n, SocketAddr::V4(from))) = s.recv_from(&mut p) {
-                if let Some(v) =
-                    parse_reply(p.get(..n).unwrap_or_default(), *from.ip()).filter(|_| out.len() < MAX_SUGGESTIONS)
+        let mut quiet = true;
+        for s in sockets {
+            // A flood on one adapter must neither delay the end nor hide the other adapters
+            for _ in 0..64 {
+                let Ok((n, SocketAddr::V4(from))) = s.recv_from(&mut p) else {
+                    break;
+                };
+                quiet = false;
+                if let Some(v) = parse_reply(p.get(..n).unwrap_or_default(), *from.ip())
+                    .filter(|v| wanted.is_none_or(|w| v.uuid == w) && out.len() < most)
                 {
-                    out.insert((v.ip, v.uuid.clone()), v);
+                    out.insert(v.ip, v);
                 }
             }
         }
-        deadline.sleep(Duration::from_millis(50))?;
+        if quiet {
+            deadline.sleep(Duration::from_millis(50))?;
+        } else {
+            deadline.check()?;
+        }
     }
     Ok(out.into_values().collect())
 }
@@ -201,7 +237,7 @@ pub fn parse_reply(b: &[u8], from: Ipv4Addr) -> Option<Suggestion> {
 
 /// Name starting at `i` and the position after it. Pointers only lead backwards, so the search always ends.
 fn name(b: &[u8], mut i: usize) -> Option<(String, usize)> {
-    let (mut out, mut after, mut limit) = (String::new(), None, i);
+    let (mut out, mut after, mut limit, mut pointers) = (String::new(), None, i, 0);
     loop {
         let n = usize::from(*b.get(i)?);
         match n >> 6 {
@@ -219,12 +255,103 @@ fn name(b: &[u8], mut i: usize) -> Option<(String, usize)> {
             3 => {
                 let target = (n & 0x3f) << 8 | usize::from(*b.get(i + 1)?);
                 after.get_or_insert(i + 2);
-                if target >= limit {
+                pointers += 1;
+                if target >= limit || pointers > MAX_POINTERS {
                     return None;
                 }
                 (i, limit) = (target, target);
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CAPTURE: &[u8] = include_bytes!("../tests/data/mdns.bin");
+    const UUID: &str = "00000000-1111-2222-3333-444444444444";
+
+    /// The real reply with another address and identifier
+    fn reply(ip: Ipv4Addr, uuid: &str) -> Vec<u8> {
+        let mut b = CAPTURE.to_vec();
+        for (old, new) in [
+            (&[192, 168, 0, 50][..], &ip.octets()[..]),
+            (UUID.as_bytes(), uuid.as_bytes()),
+        ] {
+            let i = b.windows(old.len()).position(|w| w == old).unwrap();
+            b[i..i + old.len()].copy_from_slice(new);
+        }
+        b
+    }
+
+    fn socket(ip: Ipv4Addr) -> UdpSocket {
+        let s = UdpSocket::bind((ip, 0)).unwrap();
+        s.set_nonblocking(true).unwrap();
+        s
+    }
+
+    fn search(before: &[(Ipv4Addr, Vec<u8>)], wanted: Option<&str>) -> Vec<Suggestion> {
+        let s = socket(Ipv4Addr::LOCALHOST);
+        let target = s.local_addr().unwrap();
+        for (from, b) in before {
+            UdpSocket::bind((*from, 0)).unwrap().send_to(b, target).unwrap();
+        }
+        // Asks itself, that packet is ignored
+        collect(&[s], target, wanted, Duration::from_millis(300), &CancelToken::new()).unwrap()
+    }
+
+    #[test]
+    fn nobody_can_crowd_out_the_printer() {
+        let (liar, printer) = (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3));
+        let mut packets: Vec<_> = (0..40)
+            .map(|i| (liar, reply(liar, &format!("{i:08}-1111-2222-3333-444444444444"))))
+            .collect();
+        packets.push((printer, reply(printer, UUID)));
+        assert!(search(&packets, None).iter().any(|v| v.ip == printer));
+        // Many forged addresses with other identifiers
+        let mut packets: Vec<_> = (10..50)
+            .map(|i| Ipv4Addr::new(127, 0, 1, i))
+            .map(|ip| (ip, reply(ip, "99999999-1111-2222-3333-444444444444")))
+            .collect();
+        packets.push((printer, reply(printer, UUID)));
+        assert_eq!(
+            search(&packets, Some(UUID)).iter().map(|v| v.ip).collect::<Vec<_>>(),
+            [printer]
+        );
+    }
+
+    #[test]
+    fn a_flood_ends_with_the_search() {
+        let s = socket(Ipv4Addr::LOCALHOST);
+        let target = s.local_addr().unwrap();
+        let done = AtomicBool::new(false);
+        // Long chains of pointers used to take longer to read than to send
+        let mut b = b"\0\0\x84\0\0\0\0\x40\0\0\0\0\0\0\x63\0\x01\0\0\0\0\x1f\x40\0\0".to_vec();
+        while b.len() < 23 + 8000 {
+            let [x, y] = ((b.len() as u16 - 2) | 0xc000).to_be_bytes();
+            b.extend([x, y]);
+        }
+        let [x, y] = ((b.len() as u16 - 2) | 0xc000).to_be_bytes();
+        (0..63).for_each(|_| b.extend([x, y, 0, 99, 0, 1, 0, 0, 0, 0, 0, 0]));
+        let elapsed = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let from = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    // Ends by itself, so that the test fails instead of hanging
+                    let start = Instant::now();
+                    while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                        let _ = from.send_to(&b, target);
+                    }
+                });
+            }
+            let start = Instant::now();
+            collect(&[s], target, None, Duration::from_millis(300), &CancelToken::new()).unwrap();
+            done.store(true, Ordering::SeqCst);
+            start.elapsed()
+        });
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 }

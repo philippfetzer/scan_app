@@ -79,7 +79,11 @@ impl Main {
         } else {
             s.name.clone()
         };
-        let mut info = format!("{} \u{b7} {time}", tf("pages", &[("n", &s.pages.to_string())]));
+        let first = match &s.problem {
+            Some(e) => i18n::document_error(e).to_owned(),
+            None => tf("pages", &[("n", &s.pages.to_string())]),
+        };
+        let mut info = format!("{first} \u{b7} {time}");
         if s.exported {
             info = format!("{info} \u{b7} {}", t("saved"));
         }

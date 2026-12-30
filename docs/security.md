@@ -8,11 +8,11 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 - If it does not match, the connection is blocked. There is no "continue anyway". Pairing again is a deliberate step in the settings.
 - Scans and prints never fall back to an unencrypted connection.
 - mDNS and SNMP can be forged. mDNS only suggests addresses, SNMP only delivers values to display. Neither triggers an action.
-- Me.Scan trusts the certificate that answers during setup. Pair the printer in a network you trust.
+- Me.Scan trusts the certificate that answers during setup and does not show its fingerprint. Pair the printer in a network you trust.
 
 ## Panel button service
 
-- Listens only on the network adapter in the printer's own network, never on a VPN.
+- Listens only on the network adapter in the printer's own network, never on an adapter that Windows reports as a VPN. Some VPN programs look like an ordinary network card. Even then the printer first has to prove itself with its certificate.
 - A button press is only a hint. The scan always comes from the paired printer, after its certificate was checked.
 - At most one scan at a time, with a minimum gap and an hourly limit. Every scan is announced with a notification.
 - At most four connections at a time, each limited to 5 seconds and 64 KB.
@@ -20,14 +20,14 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 
 ## Incoming data
 
-- Every reply has a size limit and a total deadline. Image dimensions are checked before decoding.
+- Every reply has a size limit and a total deadline. Sending a print job is limited by silence instead, because the printer takes the data only as fast as it prints. Image dimensions are checked before decoding.
 - XML is read without external entities and with limited depth. Redirects are not followed.
 - All parsers are fuzzed, see [`examples/fuzz.rs`](../crates/printer/examples/fuzz.rs).
 
 ## Documents
 
 - Editable sessions keep the unmodified JPEGs, including removed pages. Protect the session directory and any synchronised target folder accordingly. Deleting a session does not erase exported files.
-- A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact.
+- A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact. PDFs with restrictions or a second password are not merged, because the copy would lose them.
 - Recovery or migration of legacy masks requires explicit review before printing or exporting.
 
 - Redacting overwrites the pixels. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear.

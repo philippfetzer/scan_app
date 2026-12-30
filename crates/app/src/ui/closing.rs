@@ -134,6 +134,10 @@ impl Main {
     pub(super) fn close_answered(&mut self, answer: ContentDialogResult, c: &Ctx) {
         let running = self.at_stake() == Some(Stake::Running);
         self.leaving = match (answer, running) {
+            // The end of a print that is already being cancelled is not a failure
+            (ContentDialogResult::Primary, true) if self.job.as_ref().is_some_and(|j| j.stopping) => {
+                Some(Leaving::Cancel)
+            }
             (ContentDialogResult::Primary, true) => Some(Leaving::Wait),
             (ContentDialogResult::Secondary, true) => Some(Leaving::Cancel),
             (ContentDialogResult::Primary, false) => {
@@ -145,12 +149,15 @@ impl Main {
                 let _ = c.close_window();
                 return;
             }
-            _ => return,
+            _ => {
+                self.leaving = None;
+                return;
+            }
         };
         if let Some(e) = &mut self.editor {
             e.stop_timer();
         }
-        if self.leaving == Some(Leaving::Cancel) {
+        if answer == ContentDialogResult::Secondary {
             if let Some((cancel, _)) = &self.scanning {
                 cancel.cancel();
             }
@@ -179,7 +186,11 @@ impl Main {
         if self.dialog.is_none() && stake != Some(Stake::Running) && self.leaving.take().is_some() {
             return self.close(true, c);
         }
-        let held = stake.is_some() || self.pc_name.is_some() || self.editor.as_ref().is_some_and(Editor::unconfirmed);
+        let e = self.editor.as_ref();
+        let held = stake.is_some()
+            || self.pc_name.is_some()
+            || e.is_some_and(Editor::unconfirmed)
+            || e.is_some_and(Editor::is_examining);
         if self.update == Search::Installing {
             let session = self.editor.as_ref().map(|e| e.session.id());
             if session != self.reopen {

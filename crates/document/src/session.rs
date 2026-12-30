@@ -1,7 +1,10 @@
 //! A session is a folder with the untouched scans and one file that lists pages, order and editing steps.
 //!
 //! A page counts as saved only once its image and the session file are on disk.
-use crate::{Error, Result, files, imaging::Steps};
+use crate::{
+    Error, Result, files,
+    imaging::{self, Findings, Steps},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -13,6 +16,9 @@ use std::{
 pub const VERSION: u32 = 2;
 const FILE: &str = "session.json";
 const BACKUP: &str = "session.bak";
+const LOCK: &str = "session.lock";
+/// Beginning of the names of folders that are being deleted. No session can have such a name.
+const DELETED: &str = "~deleted-";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
@@ -66,11 +72,16 @@ pub struct Summary {
     pub pages: usize,
     pub exported: bool,
     pub first: Option<Page>,
+    /// Why this session cannot be opened at the moment. It is listed nevertheless, so that nobody thinks it is lost.
+    pub problem: Option<Error>,
 }
 
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    millis(SystemTime::now())
+}
+
+fn millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
@@ -82,6 +93,12 @@ impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Result<Self> {
         let folder = folder.into();
         fs::create_dir_all(&folder)?;
+        // Rests of a deletion that was interrupted
+        for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(DELETED)) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
         Ok(Self(folder))
     }
 
@@ -99,16 +116,27 @@ impl Store {
                 if !e.file_type().ok()?.is_dir() {
                     return None;
                 }
-                let (d, _) = read(&e.path()).ok()?;
+                self.path(&id).ok()?;
+                let (d, recovered, problem) = match read(&e.path()) {
+                    Ok((d, recovered)) => (d, recovered, None),
+                    // Nothing in there, for example a session that is just being created
+                    Err(Error::NotFound) => return None,
+                    Err(e) => (Data::empty(created(&id), 0), false, Some(e)),
+                };
                 Some(Summary {
-                    id,
                     name: d.name,
                     changed: d.changed,
-                    pages: d.pages.len(),
+                    pages: if recovered && d.pages.is_empty() {
+                        images(&e.path()).len()
+                    } else {
+                        d.pages.len()
+                    },
                     order: d.order,
                     changed_offset: d.changed_offset,
                     exported: d.exported,
                     first: d.pages.into_iter().next(),
+                    id,
+                    problem,
                 })
             })
             .collect();
@@ -116,37 +144,57 @@ impl Store {
         out
     }
 
+    /// A new session. It disappears again if it is closed without ever getting a page.
     pub fn create(&self, name: &str) -> Result<Session> {
+        let mut s = self.begin(name)?;
+        s.save()?;
+        Ok(s)
+    }
+
+    fn begin(&self, name: &str) -> Result<Session> {
         let created = now();
         for n in 0..1000 {
             let folder = self.0.join(format!("{created:013}-{n}"));
             match fs::create_dir(&folder) {
                 Ok(()) => {
-                    let mut s = Session {
-                        _lock: lock(&folder)?,
+                    let lock = lock(&folder).inspect_err(|_| {
+                        let _ = fs::remove_dir(&folder);
+                    })?;
+                    let offset = Some(crate::time::offset(created));
+                    return Ok(Session {
                         folder,
                         data: Data {
-                            version: VERSION,
                             name: name.into(),
-                            order: next_order(&self.0)?,
-                            created_offset: Some(crate::time::offset(created)),
-                            changed_offset: Some(crate::time::offset(created)),
-                            needs_review: false,
-                            removed: vec![],
-                            created,
-                            changed: created,
-                            exported: false,
-                            pages: Vec::new(),
+                            created_offset: offset,
+                            changed_offset: offset,
+                            ..Data::empty(created, next_order(&self.0))
                         },
-                    };
-                    s.save()?;
-                    return Ok(s);
+                        missing: 0,
+                        fresh: true,
+                        pending: None,
+                        lock: Some(lock),
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
         }
         Err(Error::System("no free session name".into()))
+    }
+
+    /// A new session with this scan. Only fails if the image itself cannot be stored. Without its entry in the list the
+    /// page is still found when the session is opened again.
+    pub fn keep(&self, jpeg: &[u8], dpi: u32) -> Result<(Session, Page)> {
+        let mut s = self.begin("")?;
+        let page = match (s.insert(0, jpeg, dpi, None), s.pending.take()) {
+            (Ok(page), _) => page,
+            (Err(_), Some(page)) => {
+                s.data.pages.push(page.clone());
+                page
+            }
+            (Err(e), None) => return Err(e),
+        };
+        Ok((s, page))
     }
 
     fn path(&self, id: &str) -> Result<PathBuf> {
@@ -164,35 +212,38 @@ impl Store {
         let lock = lock(&folder)?;
         drop(gate);
         let (mut data, recovered) = read(&folder)?;
-        if recovered && folder.join(FILE).is_file() {
-            let bytes = fs::read(folder.join(FILE))?;
-            files::save_unique(&folder, "damaged-session", "json", &bytes)?;
-        }
+        // Keep the damaged file for a closer look. As long as that is impossible, it is not replaced.
+        let kept = !recovered
+            || fs::read(folder.join(FILE)).map_or(true, |d| {
+                files::save_unique(&folder, "damaged-session", "json", &d).is_ok()
+            });
         let mut repaired = false;
-        for page in &data.pages {
-            self.path(&page.id)?;
+        let before = data.pages.len();
+        data.pages.retain(|page| {
             let path = folder.join(format!("{}.jpg", page.id));
-            if !path.try_exists()? {
-                // Older clients renamed before updating the index.
-                fs::rename(path.with_extension("removed"), &path)?;
-                repaired = true;
+            if self.path(&page.id).is_err() {
+                return false;
             }
-        }
-        if data.version > VERSION {
-            return Err(Error::Newer);
-        }
+            let there = |p: &Path| p.try_exists().unwrap_or(true);
+            if there(&path) {
+                return true;
+            }
+            // Older clients renamed before updating the index. If the image is really gone, the others still count.
+            let old = path.with_extension("removed");
+            repaired |= fs::rename(&old, &path).is_ok();
+            there(&path) || there(&old)
+        });
+        let missing = before - data.pages.len();
         // Images that made it to disk but not into the list, for example after a power cut
-        let mut lost: Vec<String> = fs::read_dir(&folder)?
-            .flatten()
-            .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".jpg")?.to_owned()))
-            .filter(|id| self.path(id).is_ok() && !data.removed.contains(id) && !data.pages.iter().any(|p| p.id == *id))
-            .collect();
-        lost.sort();
+        rescue_staged(&folder);
         let mut found = false;
-        for id in lost {
+        for id in images(&folder) {
+            if data.removed.contains(&id) || data.pages.iter().any(|p| p.id == id) {
+                continue;
+            }
             if let Some(p) = fs::read(folder.join(format!("{id}.jpg")))
                 .ok()
-                .and_then(|d| crate::imaging::size(&d).ok())
+                .and_then(|d| imaging::size(&d).ok())
             {
                 data.pages.push(Page {
                     offset: None,
@@ -211,27 +262,27 @@ impl Store {
         let mut s = Session {
             folder,
             data,
-            _lock: lock,
+            missing,
+            fresh: false,
+            pending: None,
+            lock: Some(lock),
         };
-        if recovered || found || repaired {
+        if recovered || found || repaired || missing > 0 {
             s.data.needs_review = true;
             s.data.exported = false;
-            s.save()?;
+            // If this fails, the next time finds the same again
+            if kept {
+                let _ = s.save();
+            }
         }
         Ok(s)
     }
 
     fn gate(&self) -> Result<File> {
-        let guard = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.0.join("sessions.lock"))?;
-        guard.lock()?;
-        Ok(guard)
+        gate(&self.0)
     }
 
+    /// Deletes a session completely or, if one of its files is in use, not at all.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.delete_if(id, None)
     }
@@ -249,7 +300,7 @@ impl Store {
             for entry in fs::read_dir(&folder)? {
                 let path = entry?.path();
                 let name = path.file_name().and_then(|n| n.to_str()).ok_or(Error::InUse)?;
-                if matches!(name, FILE | BACKUP | "session.lock") {
+                if matches!(name, FILE | BACKUP | LOCK) || files::is_staged(name) {
                     continue;
                 }
                 if let Some(id) = name.strip_suffix(".jpg")
@@ -262,7 +313,22 @@ impl Store {
             }
         }
         drop(locked);
-        Ok(fs::remove_dir_all(folder)?)
+        // Renaming works for all files or none, and nobody can open the session under the new name
+        let gone = self.0.join(format!("{DELETED}{id}"));
+        let mut tries = 0;
+        while let Err(e) = fs::rename(&folder, &gone) {
+            // A preview that is just being loaded is done in a moment
+            tries += 1;
+            if e.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(e.into());
+            } else if tries == 10 {
+                return Err(Error::InUse);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        // What cannot be removed now is removed at the next start
+        let _ = fs::remove_dir_all(gone);
+        Ok(())
     }
 
     /// Original image of a page, also while another window has the session open
@@ -288,28 +354,99 @@ fn lock(folder: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .share_mode(0)
-        .open(folder.join("session.lock"))?)
+        .open(folder.join(LOCK))?)
 }
 
-fn next_order(root: &Path) -> Result<u64> {
+fn gate(root: &Path) -> Result<File> {
+    let guard = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join("sessions.lock"))?;
+    guard.lock()?;
+    Ok(guard)
+}
+
+/// Time in the name of a session folder
+fn created(id: &str) -> i64 {
+    id.get(..13).and_then(|t| t.parse().ok()).unwrap_or_else(now)
+}
+
+/// Pages on the disk in the order in which they were scanned, whether they are in the list or not
+fn images(folder: &Path) -> Vec<String> {
+    let mut all: Vec<String> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".jpg")?.to_owned()))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .collect();
+    all.sort();
+    all
+}
+
+/// A complete scan that was not renamed anymore before the power went becomes a page. Everything else stays where it is.
+fn rescue_staged(folder: &Path) {
+    for e in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if !e.file_name().to_str().is_some_and(files::is_staged) {
+            continue;
+        }
+        let complete = fs::read(e.path()).is_ok_and(|d| {
+            let end = d.get(d.len().saturating_sub(1024)..).unwrap_or_default();
+            d.starts_with(&[0xff, 0xd8]) && end.windows(2).any(|w| w == [0xff, 0xd9]) && imaging::decode(&d).is_ok()
+        });
+        let time = e.metadata().and_then(|m| m.modified()).map_or_else(|_| now(), millis);
+        if complete {
+            let _ = files::publish(&e.path(), &folder.join(format!("{}.jpg", free_id(folder, time))));
+        }
+    }
+}
+
+fn free_id(folder: &Path, time: i64) -> String {
+    let mut n = 0u32;
+    loop {
+        let id = format!("{time:013}-{n}");
+        if !["jpg", "removed"]
+            .iter()
+            .any(|x| folder.join(format!("{id}.{x}")).exists())
+        {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+/// Number for the next change. The counter is only a shortcut: if it is lost, damaged or locked, the sessions themselves
+/// tell how far it had come. Nothing here may keep a scan from being stored.
+fn next_order(root: &Path) -> u64 {
     let guard = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(root.join("order.lock"))?;
-    guard.lock()?;
+        .open(root.join("order.lock"))
+        .and_then(|f| f.lock().map(|()| f));
     let path = root.join("order");
-    let last = if path.try_exists()? {
-        fs::read_to_string(&path)?
-            .parse::<u64>()
-            .map_err(|_| Error::System("bad session counter".into()))?
-    } else {
-        0
-    };
-    let order = last.checked_add(1).ok_or(Error::DiskFull)?;
-    files::replace(&path, order.to_string().as_bytes())?;
-    Ok(order)
+    let last = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .filter(|n| *n < u64::MAX);
+    let order = last.unwrap_or_else(|| highest(root)).saturating_add(1);
+    if guard.is_ok() {
+        let _ = files::replace(&path, order.to_string().as_bytes());
+    }
+    order
+}
+
+fn highest(root: &Path) -> u64 {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some(read(&e.path()).ok()?.0.order))
+        .max()
+        .unwrap_or(0)
 }
 
 fn read(folder: &Path) -> Result<(Data, bool)> {
@@ -320,8 +457,10 @@ fn read(folder: &Path) -> Result<(Data, bool)> {
     for name in [FILE, BACKUP] {
         let text = match fs::read(folder.join(name)) {
             Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+            // Used by another program for the moment, there is nothing to repair
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Err(e.into()),
+            // Missing, or on a damaged part of the disk
+            Err(_) => continue,
         };
         if serde_json::from_slice::<Version>(&text).is_ok_and(|v| v.version > VERSION) {
             return Err(Error::Newer);
@@ -345,39 +484,66 @@ fn read(folder: &Path) -> Result<(Data, bool)> {
         }
     }
     // Both files are gone or damaged: the images alone are enough to rebuild the session
-    let images = fs::read_dir(folder)?
-        .flatten()
-        .any(|e| e.path().extension().is_some_and(|x| x == "jpg"));
-    if !images {
+    fs::read_dir(folder)?;
+    if images(folder).is_empty() {
         return Err(Error::NotFound);
     }
-    let created = folder
-        .file_name()
-        .and_then(|n| n.to_str()?.get(..13)?.parse().ok())
-        .unwrap_or_else(now);
+    let created = created(folder.file_name().and_then(|n| n.to_str()).unwrap_or_default());
     Ok((
         Data {
-            order: 0,
-            created_offset: None,
-            changed_offset: None,
-            removed: vec![],
             needs_review: true,
+            ..Data::empty(created, 0)
+        },
+        true,
+    ))
+}
+
+impl Data {
+    fn empty(created: i64, order: u64) -> Self {
+        Self {
             version: VERSION,
             name: String::new(),
+            order,
+            created_offset: None,
+            changed_offset: None,
+            removed: Vec::new(),
+            needs_review: false,
             created,
             changed: created,
             exported: false,
             pages: Vec::new(),
-        },
-        true,
-    ))
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Session {
     folder: PathBuf,
     pub data: Data,
-    _lock: File,
+    /// Pages of the list whose image was gone when the session was opened
+    pub missing: usize,
+    /// Created by this program and not opened from the disk
+    fresh: bool,
+    /// Image that is on the disk while its entry could not be saved
+    pending: Option<Page>,
+    /// Only empty while the session is being dropped
+    lock: Option<File>,
+}
+
+impl Drop for Session {
+    /// If the first scan could not be stored, nothing is left behind.
+    fn drop(&mut self) {
+        let unused = self.fresh && self.data.pages.is_empty() && self.data.removed.is_empty();
+        if !unused || !images(&self.folder).is_empty() {
+            return;
+        }
+        let _gate = self.folder.parent().map(gate);
+        drop(self.lock.take());
+        for name in [FILE, BACKUP, LOCK] {
+            let _ = fs::remove_file(self.folder.join(name));
+        }
+        let _ = fs::remove_dir(&self.folder);
+    }
 }
 
 impl Session {
@@ -388,42 +554,29 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// Stores a page and what a look at it reveals, without changing it.
     pub fn add(&mut self, at: usize, jpeg: &[u8], dpi: u32) -> Result<Page> {
-        let analysis = crate::imaging::examine(&crate::imaging::decode(jpeg)?);
-        self.insert(at, jpeg, dpi, analysis, Steps::default(), None)
+        let mut page = self.insert(at, jpeg, dpi, None)?;
+        if let Ok(found) = imaging::decode(jpeg).map(|i| imaging::examine(&i)) {
+            // The page is stored already, so a failure here must not look like one that needs another try
+            if self.correct(&page.id, found, Steps::default()).is_ok() {
+                (page.skew, page.blank) = (found.angle, found.blank);
+            }
+        }
+        Ok(page)
     }
 
-    /// The original is durable before publication. A replacement changes both memberships together.
-    pub fn insert(
-        &mut self,
-        at: usize,
-        jpeg: &[u8],
-        dpi: u32,
-        analysis: crate::imaging::Findings,
-        steps: Steps,
-        replace: Option<&str>,
-    ) -> Result<Page> {
-        let (width, height) = crate::imaging::size(jpeg)?;
-        let scanned = now();
-        let suffix = (0..10000)
-            .find(|n| {
-                !self.folder.join(format!("{scanned:013}-{n}.jpg")).exists()
-                    && !self.folder.join(format!("{scanned:013}-{n}.removed")).exists()
-            })
-            .ok_or(Error::DiskFull)?;
-        let id = format!("{scanned:013}-{suffix}");
-        let path = self.folder.join(format!("{id}.jpg"));
-        files::original(&path, jpeg)?;
-        let page = Page {
-            id,
-            width,
-            height,
-            dpi,
-            scanned,
-            offset: Some(crate::time::offset(scanned)),
-            steps,
-            skew: analysis.angle,
-            blank: analysis.blank,
+    /// Stores a page as it was scanned, before anything else is done with it. `replace` takes the place of another page.
+    ///
+    /// The image is safe on the disk first. If the list cannot be saved, the image stays: the next attempt with the same
+    /// scan continues there, otherwise it is found when the session is opened again.
+    pub fn insert(&mut self, at: usize, jpeg: &[u8], dpi: u32, replace: Option<&str>) -> Result<Page> {
+        if replace.is_some_and(|old| !self.data.pages.iter().any(|p| p.id == old)) {
+            return Err(Error::NotFound);
+        }
+        let page = match self.pending.take() {
+            Some(p) if p.dpi == dpi && self.original(&p.id).is_ok_and(|d| d == jpeg) => p,
+            _ => self.write(jpeg, dpi)?,
         };
         let result = self.change(|data| {
             let index = if let Some(old) = replace {
@@ -437,10 +590,40 @@ impl Session {
             Ok(())
         });
         if let Err(e) = result {
-            fs::remove_file(path)?;
+            self.pending = Some(page);
             return Err(e);
         }
         Ok(page)
+    }
+
+    fn write(&self, jpeg: &[u8], dpi: u32) -> Result<Page> {
+        let (width, height) = imaging::size(jpeg)?;
+        let scanned = now();
+        let id = free_id(&self.folder, scanned);
+        files::original(&self.folder.join(format!("{id}.jpg")), jpeg)?;
+        Ok(Page {
+            id,
+            width,
+            height,
+            dpi,
+            scanned,
+            offset: Some(crate::time::offset(scanned)),
+            steps: Steps::default(),
+            skew: 0.0,
+            blank: false,
+        })
+    }
+
+    /// Takes over what the automatic correction found, after the page was stored. Steps that are already there stay.
+    pub fn correct(&mut self, page: &str, found: Findings, steps: Steps) -> Result<()> {
+        self.change(|data| {
+            let p = data.pages.iter_mut().find(|p| p.id == page).ok_or(Error::NotFound)?;
+            (p.skew, p.blank) = (found.angle, found.blank);
+            if p.steps.is_original() {
+                p.steps = steps;
+            }
+            Ok(())
+        })
     }
 
     /// Roll back the in-memory state when the new metadata cannot be committed.
@@ -481,7 +664,7 @@ impl Session {
 
     /// Saves changes to pages or name. The session then counts as not exported.
     pub fn touch(&mut self) -> Result<()> {
-        self.data.order = next_order(self.folder.parent().ok_or(Error::NotFound)?)?;
+        self.data.order = next_order(self.folder.parent().ok_or(Error::NotFound)?);
         self.data.changed = now();
         self.data.changed_offset = Some(crate::time::offset(self.data.changed));
         self.data.exported = false;
