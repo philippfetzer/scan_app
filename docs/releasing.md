@@ -12,7 +12,7 @@ Everything runs on the maintainer's PC. The project does not use GitHub Actions,
 2. Run `tools\check.ps1 -Pdf`. If everything passes, open a pull request from `dev` to `main` and merge it with a merge commit.
 3. Check out the merge commit and run `tools\release.ps1`. It stops unless this is the latest commit of `main` on GitHub without local changes, runs all checks again and builds the installers for both platforms, the checksums and the release page into `target\release-build`, without anything from earlier builds.
 4. Read all changes since the last release, `release.ps1` names the command. Whoever can write to GitHub could have added something, and the signature vouches for it.
-5. Try the installers from `target\release-build\package`: install, update over the previous version, remove. `tools\test-installer.ps1` does this on a PC or virtual machine without Me.Scan.
+5. Try the installers from `target\release-build\package`: install, update over the previous version, remove. `tools\test-installer.ps1` does this on a PC or virtual machine without Me.Scan. Start the update with the program folder as working folder, as the app of 1.0.0 and 1.0.1 does.
 6. Sign `update.json` with the first key:
    `cargo run -p update --example key -- sign <key file> <folder>\update.json`
    This also checks that the installers in the folder match the list.

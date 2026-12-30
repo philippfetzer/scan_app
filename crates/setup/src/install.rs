@@ -168,6 +168,7 @@ fn tidy(target: &Path, patience: Duration) -> Result<bool> {
 ///
 /// `ErrorKind::ResourceBusy` means the app is still working, `WouldBlock` that it runs for another user.
 pub fn install(target: &Path, files: &[(String, Vec<u8>)], patience: Duration) -> Result<()> {
+    system::step_out();
     let update = tidy(target, patience)?;
     let (stage, old) = (beside(target, "new"), beside(target, "old"));
     let list: String = files.iter().map(|f| format!("{}\n", f.0)).collect();
@@ -209,6 +210,7 @@ pub fn install(target: &Path, files: &[(String, Vec<u8>)], patience: Duration) -
 
 /// Removes our files. With `keep_remover` the running program itself stays.
 pub fn remove(target: &Path, keep_remover: bool, patience: Duration) -> Result<()> {
+    system::step_out();
     if look(target)? != Found::Nothing {
         system::close(target, patience)?;
         clear(target, None, keep_remover.then_some(REMOVER))?;
