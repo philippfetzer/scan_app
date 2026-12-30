@@ -18,9 +18,11 @@ const UNUSED: [&str; 4] = [
     "microsoft.web.webview2.core.dll",
 ];
 /// What the app cannot start without. A runtime that changed its files must not go unnoticed.
-const REQUIRED: [&str; 27] = [
+const REQUIRED: [&str; 29] = [
     "mescan.exe",
     "uninstall.exe",
+    "license.txt",
+    "third-party.txt",
     "coremessagingxp.dll",
     "dcompi.dll",
     "dwmcorei.dll",
@@ -87,6 +89,13 @@ pub fn collect(build: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// A name that stays inside its folder
+pub fn is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains([':', '/', '*', '?', '"'])
+        && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 pub fn pack(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
     let mut raw = (files.len() as u32).to_le_bytes().to_vec();
     for (name, d) in files {
@@ -132,8 +141,7 @@ fn unpack_raw(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     for _ in 0..count {
         let n = number(next(2)?);
         let name = std::str::from_utf8(next(n)?).map_err(|_| bad("name"))?.to_owned();
-        let plain = Path::new(&name).components().all(|c| matches!(c, Component::Normal(_)));
-        if name.is_empty() || !plain || name.contains([':', '/', '*', '?', '"']) {
+        if !is_plain(&name) {
             return Err(bad("name"));
         }
         list.push((name, number(next(8)?)));

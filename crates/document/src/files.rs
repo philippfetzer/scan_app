@@ -3,8 +3,17 @@ use crate::Result;
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+
+/// Beginning of the names of files that are not finished yet
+const STAGED: &str = "~mescan-";
+
+/// Whether this is the name of a file that was being written when the app or the PC stopped
+pub(crate) fn is_staged(name: &str) -> bool {
+    name.starts_with(STAGED) && name.ends_with(".part")
+}
 
 /// Writes a new file and forces it to disk. Fails if the file already exists.
 pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
@@ -33,7 +42,7 @@ fn stage(folder: &Path, data: &[u8]) -> Result<Pending> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..1024 {
         let path = folder.join(format!(
-            "~mescan-{}-{}.part",
+            "{STAGED}{}-{}.part",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -50,6 +59,32 @@ fn stage(folder: &Path, data: &[u8]) -> Result<Pending> {
     Err(std::io::Error::from(ErrorKind::AlreadyExists).into())
 }
 
+/// Removes files that were never finished, for example because the power went. They contain documents without a name, and
+/// nobody would look for them. Another program or PC may be writing to the same folder, so only old ones go.
+pub fn tidy(folder: &Path) {
+    const OLD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    for e in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let ours = e.file_name().to_str().is_some_and(|n| {
+            let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+            n.strip_prefix(STAGED)
+                .and_then(|n| n.strip_suffix(".part"))
+                .and_then(|n| n.split_once('-'))
+                .is_some_and(|(a, b)| number(a) && number(b))
+        });
+        let old = || {
+            let m = e.metadata().ok()?;
+            Some(m.is_file() && m.modified().ok()?.elapsed().ok()? > OLD)
+        };
+        if ours && old() == Some(true) {
+            // Fails while somebody has the file open
+            let alone = OpenOptions::new().write(true).share_mode(0).open(e.path());
+            if alone.map(drop).is_ok() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// Replaces a file in one step after flushing the staged content.
 pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = stage(path.parent().ok_or(crate::Error::NoAccess)?, data)?;
@@ -58,13 +93,28 @@ pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Windows rename replaces its destination. MoveFileW instead fails on collision.
-fn publish(tmp: &Path, path: &Path) -> std::io::Result<()> {
+/// Path for Windows itself, with the prefix that allows more than 260 characters. The standard library does the same.
+fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let (a, b) = (wide(tmp), wide(path));
+    let text = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
+    let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    let (prefix, rest) = if full.starts_with(&text(r"\\?\")) || full.starts_with(&text(r"\\.\")) {
+        ("", full.as_slice())
+    } else if let Some(share) = full.strip_prefix(text(r"\\").as_slice()) {
+        (r"\\?\UNC\", share)
+    } else {
+        (r"\\?\", full.as_slice())
+    };
+    Ok(prefix.encode_utf16().chain(rest.iter().copied()).chain([0]).collect())
+}
+
+/// Gives a finished file its name and waits until that is on the disk as well. Fails if the name is taken, while the
+/// rename of the standard library replaces the other file.
+pub(crate) fn publish(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let (a, b) = (wide(tmp)?, wide(path)?);
     // SAFETY: both UTF-16 paths are terminated and live through the call.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -147,8 +197,7 @@ pub fn clean_name(text: &str) -> String {
 
 /// Bytes still free for this user on the drive that holds the folder.
 pub fn free_space(folder: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let path = wide(folder).ok()?;
     let mut free = 0u64;
     // SAFETY: `path` ends with a zero, `free` is valid for writing.
     let ok = unsafe {
@@ -211,6 +260,51 @@ mod tests {
         }
         assert_eq!(clean_name("Rechnung 2026-12-29"), "Rechnung 2026-12-29");
         assert_eq!(clean_name("con"), "Scan con");
+    }
+
+    #[test]
+    fn only_old_rests_of_our_own_are_removed() {
+        let d = std::env::temp_dir().join(format!("mescan-tidy-{}", std::process::id()));
+        fs::create_dir(&d).unwrap();
+        let hours = |n: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(n * 3600);
+        let file = |name: &str, age: u64| {
+            let f = File::create(d.join(name)).unwrap();
+            f.set_modified(hours(age)).unwrap();
+        };
+        file("~mescan-12-3.part", 48);
+        file("~mescan-12-4.part", 1);
+        file("~mescan-12-5.part", 48);
+        for other in [
+            "~mescan-x-3.part",
+            "~mescan-12.part",
+            "mescan-12-3.part",
+            "~mescan-1-2.pdf",
+            "a.part",
+        ] {
+            file(other, 48);
+        }
+        let busy = File::open(d.join("~mescan-12-5.part")).unwrap();
+        tidy(&d);
+        assert!(!d.join("~mescan-12-3.part").exists());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 7);
+        drop(busy);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn long_paths_work() {
+        let base = std::env::temp_dir().join(format!("mescan-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut d = base.clone();
+        while d.as_os_str().len() < 200 {
+            d.push("Documents of a company with a long name");
+        }
+        let path = save_unique(&d, &"n".repeat(120), "pdf", b"1").unwrap();
+        assert!(path.as_os_str().len() > 300);
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+        assert_ne!(save_unique(&d, &"n".repeat(120), "pdf", b"2").unwrap(), path);
+        assert!(free_space(&d).is_some());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

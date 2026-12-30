@@ -7,7 +7,7 @@ use crate::{
 };
 use document::{
     export::finished,
-    imaging::{self, Frame, Mode, Steps},
+    imaging::{self, Findings, Frame, Mode, Steps},
     session::{Page, Session},
 };
 use std::{collections::HashMap, sync::Arc};
@@ -44,6 +44,8 @@ pub enum Edit {
     Opened,
     Previewed(u64, u64, String, Option<Preview>),
     Thumb(u64, String, Steps, Vec<u8>),
+    /// A new page was examined in the background
+    Examined(u64, String, Found),
 }
 
 pub struct Preview {
@@ -59,21 +61,17 @@ struct Shown {
     number: u64,
 }
 
+#[derive(Clone)]
 pub struct Target {
     pub purpose: Purpose,
     pub session: Option<String>,
     pub page: Option<String>,
     pub dpi: u32,
     pub wish: Wish,
-    pub analysis: Option<(imaging::Findings, Steps)>,
 }
 
-impl Target {
-    pub fn analyse(&mut self, jpeg: &[u8]) -> document::Result<()> {
-        self.analysis = Some(self.wish.plan(&imaging::decode_reduced(jpeg, 1600)?));
-        Ok(())
-    }
-}
+/// Result of a look at a new page, `None` if there is nothing to correct
+type Found = Option<(Findings, Steps)>;
 
 pub struct Editor {
     pub instance: u64,
@@ -81,6 +79,8 @@ pub struct Editor {
     pub dirty: bool,
     loading_thumb: bool,
     pub session: Session,
+    /// New pages that are stored, but not straightened and cropped yet
+    examining: HashMap<String, Wish>,
     store: Store,
     selected: usize,
     /// Reduced original of the page shown last, so that changes appear at once
@@ -93,6 +93,10 @@ pub struct Editor {
     running: bool,
     /// `true` cuts, `false` blackens
     tool: Option<(bool, Frame)>,
+    /// The frame was placed by the user, not just offered
+    placed: bool,
+    /// Page on the screen when the scan started
+    watched: Option<String>,
     drag: Option<(Grip, f64, f64, Frame)>,
     undo: Option<(usize, Page)>,
     pub hands_free: bool,
@@ -113,6 +117,7 @@ impl Editor {
             loading_thumb: false,
             dirty: false,
             session,
+            examining: HashMap::new(),
             store,
             selected: 0,
             base: None,
@@ -122,6 +127,8 @@ impl Editor {
             generation: 0,
             running: false,
             tool: None,
+            placed: false,
+            watched: None,
             drag: None,
             undo: None,
             hands_free: false,
@@ -143,12 +150,126 @@ impl Editor {
         self.session.data.pages.get(self.selected)
     }
 
-    /// Everything needed to read the pages outside of the window's thread
+    pub fn last_is_blank(&self) -> bool {
+        self.session.data.pages.last().is_some_and(|p| p.blank)
+    }
+
+    /// New pages still have to be corrected before the window may close.
+    pub fn is_examining(&self) -> bool {
+        !self.examining.is_empty()
+    }
+
+    pub fn is_cutting(&self) -> bool {
+        matches!(self.tool, Some((true, _)))
+    }
+
+    /// The user has placed a frame or black box and might think that it already counts.
+    pub fn unconfirmed(&self) -> bool {
+        self.tool.is_some() && self.placed
+    }
+
+    /// Whether this edit would drop the open frame without the user having said so
+    pub fn leaves_frame(&self, edit: &Edit) -> bool {
+        match edit {
+            Edit::Select(n) => *n != self.selected && *n < self.session.data.pages.len(),
+            // "Cancel" for a frame is clear, "Done" for a black box is not
+            Edit::Tool(None) => !self.is_cutting(),
+            _ => false,
+        }
+    }
+
+    /// Applies the open frame.
+    pub fn apply(&mut self) -> document::Result<()> {
+        self.finish();
+        let n = self.selected;
+        if let (Some((cut, f)), Some(p)) = (self.tool, self.session.data.pages.get_mut(n)) {
+            if cut {
+                p.steps.crop = (f != [0.0, 0.0, 1.0, 1.0]).then_some(f);
+                self.tool = None;
+            } else {
+                // The tool stays open for the next place
+                if p.steps.redact.is_empty() {
+                    p.steps.mask_angle = p.steps.angle;
+                }
+                p.steps.redact.push(f);
+                self.tool = Some((false, moved(f, (0, 0), 0.0, f[3] - f[1] + 0.02)));
+            }
+            self.placed = false;
+            self.dirty = true;
+            self.session.data.exported = false;
+        }
+        self.flush()
+    }
+
+    pub fn open_frame(&mut self, cut: bool) {
+        let crop = self.page().and_then(|p| p.steps.crop);
+        self.tool = Some(if cut {
+            (true, crop.unwrap_or([0.0, 0.0, 1.0, 1.0]))
+        } else {
+            (false, [0.3, 0.4, 0.7, 0.46])
+        });
+        // The first black box already covers something, so it counts as placed
+        self.placed = !cut;
+    }
+
+    pub fn confirm(&mut self, c: &Ctx) -> document::Result<()> {
+        let r = self.apply();
+        self.refresh(c);
+        r
+    }
+
+    pub fn discard_frame(&mut self, c: &Ctx) {
+        self.tool = None;
+        self.refresh(c);
+    }
+
+    pub fn scan_started(&mut self) {
+        self.watched = self.page().map(|p| p.id.clone());
+    }
+
+    /// Everything needed to read the pages outside of the window's thread. Nothing leaves the window uncorrected only
+    /// because it was fast.
     pub fn pages(&self) -> PageSet {
+        let mut pages = self.session.data.pages.clone();
+        for p in &mut pages {
+            if let Some(wish) = self.examining.get(&p.id) {
+                correct_page(p, self.examine(&p.id, *wish, p.dpi));
+            }
+        }
         PageSet {
             store: self.store.clone(),
             session: self.session.id(),
-            pages: self.session.data.pages.clone(),
+            pages,
+        }
+    }
+
+    fn examine(&self, page: &str, wish: Wish, dpi: u32) -> Found {
+        wish.examine(&self.session.original(page).ok()?, dpi)
+    }
+
+    /// Takes over the result for a new page. Without effect if the page was finished in another way before.
+    fn examined(&mut self, page: &str, found: Found) {
+        if self.examining.remove(page).is_some()
+            && let Some(p) = self.session.data.pages.iter_mut().find(|p| p.id == page)
+        {
+            self.dirty |= correct_page(p, found);
+        }
+    }
+
+    /// Does what is left to do for new pages now. Without this, a change by the user would meet a page that is corrected
+    /// a moment later.
+    fn finish(&mut self) {
+        let left: Vec<(String, u32)> = self
+            .session
+            .data
+            .pages
+            .iter()
+            .filter(|p| self.examining.contains_key(&p.id))
+            .map(|p| (p.id.clone(), p.dpi))
+            .collect();
+        for (id, dpi) in left {
+            let found = self.examining.get(&id).and_then(|w| self.examine(&id, *w, dpi));
+            self.examined(&id, found);
         }
     }
 
@@ -159,6 +280,11 @@ impl Editor {
     }
 
     pub fn flush(&mut self) -> document::Result<()> {
+        self.finish();
+        self.write()
+    }
+
+    fn write(&mut self) -> document::Result<()> {
         if self.dirty {
             self.session.touch()?;
             self.dirty = false;
@@ -180,17 +306,30 @@ impl Editor {
         } else {
             self.session.data.pages.len()
         };
-        let (info, steps) = target.analysis.clone().ok_or(document::Error::Image)?;
-        self.session
-            .insert(at, jpeg, target.dpi, info, steps, target.page.as_deref())?;
+        let page = self.session.insert(at, jpeg, target.dpi, target.page.as_deref())?;
+        self.examining.insert(page.id, target.wish);
         self.dirty = false;
         Ok(at)
     }
 
     pub fn add(&mut self, scan: &Scan, target: &Target, can_continue: bool, c: &Ctx) -> document::Result<()> {
+        // Whoever has gone to another page or opened a frame meanwhile is not disturbed
+        let watching = self.tool.is_none() && self.page().map(|p| &p.id) == self.watched.as_ref();
         let at = self.insert_scan(target, &scan.jpeg)?;
-        self.tool = None;
-        self.selected = at.min(self.session.data.pages.len().saturating_sub(1));
+        let at = at.min(self.session.data.pages.len().saturating_sub(1));
+        if watching {
+            self.selected = at;
+        }
+        if let Some(p) = self.session.data.pages.get(at) {
+            let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
+            let (id, dpi, wish) = (p.id.clone(), p.dpi, target.wish);
+            c.spawn_background(move |_| {
+                careful(Msg::Edit(Edit::Examined(instance, id.clone(), None)), || {
+                    let found = store.original(&session, &id).ok().and_then(|j| wish.examine(&j, dpi));
+                    Msg::Edit(Edit::Examined(instance, id, found))
+                })
+            });
+        }
         if self.hands_free && can_continue && target.purpose != Purpose::Replace {
             self.tick_id = ticket();
             self.countdown = Some(PAUSE);
@@ -226,6 +365,10 @@ impl Editor {
             self.shown = None;
             return;
         };
+        // Follows as soon as the page is straight, otherwise it would jump
+        if self.examining.contains_key(&p.id) {
+            return;
+        }
         if self.original {
             // Quarter turns stay, otherwise the comparison would be hard to read.
             p.steps = Steps {
@@ -243,16 +386,17 @@ impl Editor {
             self.tool.is_none(),
         );
         c.spawn_background(move |_| {
-            let r = (|| -> document::Result<Preview> {
+            let work = || -> document::Result<Preview> {
                 let base = match base {
                     Some(b) => b,
                     None => Arc::new(imaging::decode_reduced(&store.original(&session, &p.id)?, 1600)?),
                 };
-                let i = imaging::render((*base).clone(), &p.steps, crop);
+                let i = imaging::render(hidden((*base).clone(), &p), &p.steps, crop);
                 let size = i.dimensions();
                 let jpeg = imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(i), 88)?;
                 Ok(Preview { base, jpeg, size })
-            })();
+            };
+            let r = careful(document_broken(), work);
             Msg::Edit(Edit::Previewed(instance, generation, p.id, r.ok()))
         });
     }
@@ -267,7 +411,7 @@ impl Editor {
             .data
             .pages
             .iter()
-            .find(|p| self.thumbs.get(&p.id).is_none_or(|t| t.0 != p.steps))
+            .find(|p| !self.examining.contains_key(&p.id) && self.thumbs.get(&p.id).is_none_or(|t| t.0 != p.steps))
             .cloned()
         else {
             return;
@@ -276,12 +420,12 @@ impl Editor {
         let base = self.base.as_ref().filter(|b| b.0 == p.id).map(|b| b.1.clone());
         let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
         c.spawn_background(move |_| {
-            let jpeg = match base {
-                Some(base) => thumbnail(imaging::reduced(&base, 480), &p.steps),
+            let jpeg = careful(document_broken(), || match base {
+                Some(base) => thumbnail(imaging::reduced(&base, 480), &p),
                 None => store
                     .original(&session, &p.id)
-                    .and_then(|o| thumbnail(imaging::decode_reduced(&o, 480)?, &p.steps)),
-            };
+                    .and_then(|o| thumbnail(imaging::decode_reduced(&o, 480)?, &p)),
+            });
             Msg::Edit(Edit::Thumb(instance, p.id, p.steps, jpeg.unwrap_or_default()))
         });
     }
@@ -301,6 +445,16 @@ impl Drop for Editor {
     }
 }
 
+/// `true` if the page is different now. Steps that are already there stay.
+fn correct_page(p: &mut Page, found: Found) -> bool {
+    let Some((findings, steps)) = found else { return false };
+    (p.skew, p.blank) = (findings.angle, findings.blank);
+    if p.steps.is_original() {
+        p.steps = steps;
+    }
+    true
+}
+
 /// One white pixel as PNG
 const EMPTY: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8,
@@ -308,17 +462,20 @@ const EMPTY: &[u8] = &[
     1, 0, 0x1b, 0xb6, 0xee, 0x56, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-fn thumbnail(small: image::RgbImage, steps: &Steps) -> document::Result<Vec<u8>> {
-    let i = imaging::shrink(imaging::render(small, steps, true), 200);
+/// Around black areas the preview shows the same paper as the finished page
+fn hidden(mut small: image::RgbImage, p: &Page) -> image::RgbImage {
+    imaging::hide_reduced(&mut small, &p.steps, (p.width, p.height));
+    small
+}
+
+fn thumbnail(small: image::RgbImage, p: &Page) -> document::Result<Vec<u8>> {
+    let i = imaging::shrink(imaging::render(hidden(small, p), &p.steps, true), 200);
     imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(i), 80)
 }
 
 /// Small picture of the first page for the list of scans
 pub fn cover(store: &Store, session: &str, p: &Page) -> document::Result<Vec<u8>> {
-    thumbnail(
-        imaging::decode_reduced(&store.original(session, &p.id)?, 480)?,
-        &p.steps,
-    )
+    thumbnail(imaging::decode_reduced(&store.original(session, &p.id)?, 480)?, p)
 }
 
 /// Picture of the sheet as it will be printed, small enough for the screen
@@ -330,7 +487,7 @@ pub fn sheet_preview(set: &PageSet, sheet: (u32, u32), dpi: u32) -> document::Re
     let real = (f64::from(p.dpi) * f64::from(small.width()) / f64::from(w.max(1)))
         .round()
         .max(1.0) as u32;
-    let i = imaging::render(small, &p.steps, true);
+    let i = imaging::render(hidden(small, p), &p.steps, true);
     let i = if i.width() > i.height() {
         image::imageops::rotate90(&i)
     } else {
@@ -433,6 +590,18 @@ impl Main {
         }
         let Some(e) = &mut self.editor else { return };
         let mut problem = None;
+        if matches!(
+            edit,
+            Edit::Remove
+                | Edit::Change(_)
+                | Edit::Correct(..)
+                | Edit::ToAll
+                | Edit::Tool(Some(_))
+                | Edit::Apply
+                | Edit::Original(_)
+        ) {
+            e.finish();
+        }
         match edit {
             Edit::Name(n) => {
                 if e.session.data.name != n {
@@ -516,60 +685,40 @@ impl Main {
                 }
             }
             Edit::Tool(tool) => {
-                let crop = e.page().and_then(|p| p.steps.crop);
                 e.original = false;
                 e.zoom = 1.0;
-                e.tool = tool.map(|cut| {
-                    (
-                        cut,
-                        if cut {
-                            crop.unwrap_or([0.0, 0.0, 1.0, 1.0])
-                        } else {
-                            [0.3, 0.4, 0.7, 0.46]
-                        },
-                    )
-                });
+                match tool {
+                    Some(cut) => e.open_frame(cut),
+                    None => e.tool = None,
+                }
                 e.refresh(c);
             }
             Edit::Apply => {
                 if !e.preview_ready() {
                     return;
                 }
-                let n = e.selected;
-                if let (Some((cut, f)), Some(p)) = (e.tool, e.session.data.pages.get_mut(n)) {
-                    if cut {
-                        p.steps.crop = (f != [0.0, 0.0, 1.0, 1.0]).then_some(f);
-                        e.tool = None;
-                    } else {
-                        // The tool stays open for the next place
-                        if p.steps.redact.is_empty() {
-                            p.steps.mask_angle = p.steps.angle;
-                        }
-                        p.steps.redact.push(f);
-                        e.tool = Some((false, moved(f, (0, 0), 0.0, f[3] - f[1] + 0.02)));
-                    }
-                    e.dirty = true;
-                    e.session.data.exported = false;
-                    problem = e.flush().err();
-                    e.refresh(c);
-                }
+                problem = e.confirm(c).err();
             }
             Edit::Press(g, i) => {
                 if let (Some(true), Some((_, f))) = (i.capture_succeeded, e.tool) {
                     e.drag = Some((g, i.window_x, i.window_y, f));
+                    e.placed |= !e.is_cutting();
                 }
             }
             Edit::Drag(i) => {
                 let size = e.shown.as_ref().map_or((1, 1), |s| s.size);
                 if let (Some((g, x, y, f)), Some(tool)) = (e.drag, &mut e.tool) {
                     let (w, h) = fit(size, area);
-                    tool.1 = moved(f, g, ((i.window_x - x) / w) as f32, ((i.window_y - y) / h) as f32);
+                    let new = moved(f, g, ((i.window_x - x) / w) as f32, ((i.window_y - y) / h) as f32);
+                    e.placed |= new != tool.1;
+                    tool.1 = new;
                 }
             }
             Edit::Release => e.drag = None,
             Edit::Nudge(g, x, y) => {
                 if let Some(tool) = &mut e.tool {
                     tool.1 = moved(tool.1, g, x, y);
+                    e.placed = true;
                 }
             }
             Edit::HandsFree(on) => {
@@ -592,9 +741,10 @@ impl Main {
                     return;
                 };
                 let old = p.steps.clone();
+                let long = correct::long_edge(p.width, p.height, p.dpi);
                 let straight = straight.unwrap_or(old.angle != 0.0);
                 let cut = crop.unwrap_or(old.crop.is_some());
-                correct::again(&mut p.steps, &base, straight, cut);
+                correct::again(&mut p.steps, &base, long, straight, cut);
                 if crop == Some(true) && p.steps.crop.is_none() {
                     p.steps = old;
                     self.say(InfoBarSeverity::Informational, t("auto-none"), None);
@@ -643,6 +793,18 @@ impl Main {
                     e.thumbs.insert(id, (steps, image));
                 }
                 e.thumbnails(c);
+            }
+            Edit::Examined(instance, id, found) => {
+                if e.instance != instance {
+                    return;
+                }
+                e.examined(&id, found);
+                problem = e.write().err();
+                if e.page().is_some_and(|p| p.id == id) {
+                    e.refresh(c);
+                } else {
+                    e.thumbnails(c);
+                }
             }
         }
         if let Some(x) = problem {
@@ -839,9 +1001,10 @@ impl Main {
                     )),
             );
         let ids: Vec<Key> = e.session.data.pages.iter().map(|p| Key::from(p.id.as_str())).collect();
-        let strip = ListView::new()
+        // The entries of a `ListView` cannot have a name for screen readers, those of a `GridView` can
+        let strip = GridView::new()
             .automation_name(t("page-strip"))
-            .selection_mode(ListViewSelectionMode::Single)
+            .margin(Thickness::new(4.0, 6.0, 0.0, 0.0))
             .can_reorder_items(true)
             .can_drag_items(true)
             .allow_drop(true)
@@ -852,7 +1015,7 @@ impl Main {
                     keys.iter().filter_map(|x| ids.iter().position(|i| i == x)).collect(),
                 ))
             }))
-            .items(e.session.data.pages.iter().enumerate().map(|(n, p)| {
+            .keyed_items(e.session.data.pages.iter().enumerate().map(|(n, p)| {
                 let number = (n + 1).to_string();
                 let mut parts: Vec<View> = Vec::new();
                 if let Some((_, i)) = e.thumbs.get(&p.id).filter(|(steps, _)| steps == &p.steps) {
@@ -871,17 +1034,26 @@ impl Main {
                             .into(),
                     );
                 }
-                let label = if p.blank {
-                    format!("{number} \u{b7} {}", t("page-blank"))
-                } else {
-                    number.clone()
-                };
+                let mut name = tf("page", &[("n", &number)]);
+                let mut label = number;
+                if p.blank {
+                    for s in [&mut name, &mut label] {
+                        s.push_str(" \u{b7} ");
+                        s.push_str(t("page-blank"));
+                    }
+                }
                 parts.push(faint(label).horizontal_alignment(HorizontalAlignment::Center).into());
-                DataItem::new(p.id.as_str(), tf("page", &[("n", &number)])).content(
-                    StackPanel::new()
-                        .spacing(2.0)
-                        .margin(Thickness::xy(0.0, 6.0))
-                        .children(parts),
+                // All entries are as high as the first one, so each has room for the largest picture
+                keyed(
+                    p.id.as_str(),
+                    GridViewItem::new().automation_name(name).content(
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .width(STRIP - 28.0)
+                            .height(132.0)
+                            .vertical_alignment(VerticalAlignment::Bottom)
+                            .children(parts),
+                    ),
                 )
             }));
         let mut middle: Vec<View> = vec![self.preview(e, k)];
@@ -934,7 +1106,7 @@ impl Main {
             .content(
                 row((
                     step("\u{e738}", t("zoom-out"), zoom / 1.25, zoom > 1.0),
-                    text(format!("{:.0} %", zoom * 100.0))
+                    text(format::percent((zoom * 100.0).round() as u32))
                         .font_size(12.0)
                         .width(44.0)
                         .vertical_alignment(VerticalAlignment::Center),
@@ -1053,6 +1225,9 @@ impl Main {
         let change = |f: fn(&mut Steps)| k.callback(move |()| Msg::Edit(Edit::Change(Box::new(f))));
         let mut v: Vec<View> = Vec::new();
         if e.session.data.needs_review {
+            if e.session.missing > 0 {
+                v.push(text(tf("pages-missing", &[("n", &e.session.missing.to_string())])).into());
+            }
             v.push(text(t("review-warning")).into());
             v.push(
                 Button::new()
@@ -1237,6 +1412,20 @@ fn fit(size: (u32, u32), area: (f64, f64)) -> (f64, f64) {
     (w * k, h * k)
 }
 
+fn grip_name(g: Grip) -> &'static str {
+    t(match g {
+        (-1, -1) => "frame-top-left",
+        (0, -1) => "frame-top",
+        (1, -1) => "frame-top-right",
+        (-1, 0) => "frame-left",
+        (1, 0) => "frame-right",
+        (-1, 1) => "frame-bottom-left",
+        (0, 1) => "frame-bottom",
+        (1, 1) => "frame-bottom-right",
+        _ => "frame-move",
+    })
+}
+
 /// Frame with grips for mouse, touch and arrow keys
 fn frame_views(cut: bool, f: Frame, w: f64, h: f64, k: &ViewContext<Main>) -> Vec<View> {
     let [l, t0, r, b] = f.map(f64::from);
@@ -1324,7 +1513,7 @@ fn frame_views(cut: bool, f: Frame, w: f64, h: f64, k: &ViewContext<Main>) -> Ve
             };
             // Large invisible area, small visible grip
             v.push(
-                grip((x, y), t("frame-edge"))
+                grip((x, y), grip_name((x, y)))
                     .width(28.0)
                     .height(28.0)
                     .background(Color::argb(1, 255, 255, 255))
@@ -1361,6 +1550,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_pages_are_corrected_in_time_and_only_once() {
+        let folder = std::env::temp_dir().join(format!("MeScan-editor-{}", std::process::id()));
+        let store = Store::new(&folder).unwrap();
+        let mut e = Editor::new(store.create("").unwrap(), store.clone());
+        // A coloured card in the middle of the glass
+        let scan = image::RgbImage::from_fn(620, 877, |x, y| {
+            let card = (150..400).contains(&x) && (200..360).contains(&y);
+            image::Rgb(if card { [40, 60, 120] } else { [250; 3] })
+        });
+        let jpeg = imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(scan), 90).unwrap();
+        let target = Target {
+            purpose: Purpose::NewPage,
+            session: Some(e.session.id()),
+            page: None,
+            dpi: 75,
+            wish: Wish {
+                profile: Profile::Photo,
+                straighten: true,
+                crop: true,
+            },
+        };
+        for n in 0..3 {
+            assert_eq!(e.insert_scan(&target, &jpeg).unwrap(), n);
+        }
+        let ids: Vec<String> = e.session.data.pages.iter().map(|p| p.id.clone()).collect();
+        // Stored without changes, but handed out with them
+        assert!(e.session.data.pages.iter().all(|p| p.steps.is_original()));
+        assert!(e.pages().pages.iter().all(|p| p.steps.crop.is_some()));
+        // Steps that are already there stay
+        e.session.data.pages[1].steps.turns = 1;
+        e.examined(&ids[1], e.examine(&ids[1], target.wish, 75));
+        assert!(e.session.data.pages[1].steps.crop.is_none());
+        // A failed look leaves the page as it is
+        e.examined(&ids[2], None);
+        e.flush().unwrap();
+        assert!(e.session.data.pages[0].steps.crop.is_some() && e.session.data.pages[2].steps.is_original());
+        // Removed by the user, then the result of the background arrives
+        e.session.data.pages[0].steps = Steps::default();
+        e.examined(&ids[0], e.examine(&ids[0], target.wish, 75));
+        assert!(e.session.data.pages[0].steps.is_original() && !e.dirty);
+        drop(e);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

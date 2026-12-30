@@ -7,11 +7,11 @@ use crate::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc::SyncSender,
 };
 use std::thread::{Builder, JoinHandle};
@@ -21,9 +21,17 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 pub const PORT: u16 = 2968;
 const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 253);
 const MAX_CONNECTIONS: usize = 4;
+/// Including those that are being closed
+const MAX_THREADS: usize = 8;
 const MAX_REQUEST: usize = 64 * 1024;
 const MIN_GAP: Duration = Duration::from_secs(10);
-const MAX_PER_HOUR: usize = 120;
+/// The budget for scans: so many in a row, then one more per [`REFILL`]. Somebody who never stops needs about 35 seconds
+/// for a page and could go on for 40 minutes. A used up budget blocks the button for a minute at most, no matter who
+/// used it up.
+const BUDGET: u32 = 30;
+const REFILL: Duration = Duration::from_secs(60);
+/// Pause between two notices about discarded presses
+const QUIET: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -36,13 +44,13 @@ pub enum Target {
 pub enum PushEvent {
     /// Keep the permit until the scan has ended. While it lives, no further button press is accepted.
     Pressed(Target, Permit),
-    /// Too fast, too often or while a scan is running. Should be shown to the user.
+    /// Too fast, too often or while a scan is running. Comes at most every 30 seconds.
     Discarded(Target),
     /// The service stopped working, for example because the network adapter is gone.
     Stopped,
 }
 
-/// At most one scan at a time, with a minimum gap and an hourly limit.
+/// At most one scan at a time, with a minimum gap and a budget.
 /// Owned by the app and valid across restarts of the service, otherwise a restart would allow two scans at once.
 #[derive(Clone, Debug, Default)]
 pub struct Throttle(Arc<Mutex<Counters>>);
@@ -50,20 +58,34 @@ pub struct Throttle(Arc<Mutex<Counters>>);
 #[derive(Debug, Default)]
 struct Counters {
     running: bool,
-    last: Vec<Instant>,
+    last: Option<Instant>,
+    /// When the whole budget is available again
+    full: Option<Instant>,
+    /// Last notice about a discarded press
+    told: Option<Instant>,
 }
 
 impl Throttle {
     pub fn try_start(&self, now: Instant) -> Option<Permit> {
         let mut z = self.lock();
-        z.last.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
-        if z.running || z.last.len() >= MAX_PER_HOUR || z.last.last().is_some_and(|t| now.duration_since(*t) < MIN_GAP)
-        {
+        let used = z.full.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        if z.running || used > REFILL * (BUDGET - 1) || z.last.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
             return None;
         }
         z.running = true;
-        z.last.push(now);
+        z.last = Some(now);
+        z.full = Some(now + used + REFILL);
         Some(Permit(self.clone()))
+    }
+
+    /// Whether to tell the user about a discarded press. Somebody who floods the button must not flood the screen.
+    pub fn may_tell(&self, now: Instant) -> bool {
+        let mut z = self.lock();
+        let quiet = z.told.is_some_and(|t| now.duration_since(t) < QUIET);
+        if !quiet {
+            z.told = Some(now);
+        }
+        !quiet
     }
 
     fn lock(&self) -> MutexGuard<'_, Counters> {
@@ -80,7 +102,8 @@ impl Drop for Permit {
     }
 }
 
-/// Runs until it is dropped. Listens only on the adapter in the printer's own network, never on a VPN.
+/// Runs until it is dropped. Listens only on the adapter in the printer's own network, never on one that Windows
+/// reports as a VPN.
 ///
 /// The app starts it only after the printer has proven itself at this address with its certificate.
 /// Otherwise it might listen in a foreign network that uses the same addresses.
@@ -201,7 +224,7 @@ struct Listener {
     name: String,
     events: SyncSender<PushEvent>,
     throttle: Throttle,
-    open: Arc<AtomicUsize>,
+    open: Open,
     stop: Arc<AtomicBool>,
 }
 
@@ -267,11 +290,12 @@ impl Listener {
             Ok(x) => x,
             Err(e) => return matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionReset),
         };
-        if from.ip() != self.printer_ip || self.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+        if from.ip() != self.printer_ip {
             return true;
         }
-        self.open.fetch_add(1, Ordering::SeqCst);
-        let slot = Slot(self.open.clone());
+        let Some(slot) = Slot::new(&self.open, &c, from.port()) else {
+            return true;
+        };
         let (events, throttle, stop) = (self.events.clone(), self.throttle.clone(), self.stop.clone());
         let _ = Builder::new().stack_size(256 * 1024).spawn(move || {
             let _slot = slot;
@@ -279,9 +303,12 @@ impl Listener {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let e = throttle
-                .try_start(Instant::now())
-                .map_or(PushEvent::Discarded(target), |e| PushEvent::Pressed(target, e));
+            let now = Instant::now();
+            let e = match throttle.try_start(now) {
+                Some(permit) => PushEvent::Pressed(target, permit),
+                None if throttle.may_tell(now) => PushEvent::Discarded(target),
+                None => return,
+            };
             // If the app accepts nothing more, the permit is dropped here and the button stays usable
             let _ = events.try_send(e);
         });
@@ -289,12 +316,34 @@ impl Listener {
     }
 }
 
+/// The connections in use, oldest first, each with the port of the other side
+type Open = Arc<Mutex<Vec<(u16, TcpStream)>>>;
+
 /// Frees the slot even if the thread does not start or panics.
-struct Slot(Arc<AtomicUsize>);
+struct Slot(Open, u16);
+
+impl Slot {
+    /// Silent connections must not keep the button from working, so the oldest ones make room.
+    fn new(open: &Open, c: &TcpStream, port: u16) -> Option<Self> {
+        let copy = c.try_clone().ok()?;
+        let mut all = open.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= MAX_THREADS {
+            return None;
+        }
+        for (_, old) in all.iter().take((all.len() + 1).saturating_sub(MAX_CONNECTIONS)) {
+            let _ = old.shutdown(Shutdown::Both);
+        }
+        all.push((port, copy));
+        Some(Self(open.clone(), port))
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = all.iter().position(|(port, _)| *port == self.1) {
+            all.remove(i);
+        }
     }
 }
 

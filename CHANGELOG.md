@@ -4,6 +4,89 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-30
+
+Corrections after a complete review and a security audit. An update is recommended for everybody.
+
+### New
+
+- Printing can be cancelled while pages are still being sent, and the app shows what the printer is doing in the meantime.
+- The licences of all libraries are part of the installation.
+- The settings show the day of the latest release, and say so if the search for updates has not worked for a long time.
+- Me.Scan warns if a device with a different certificate than the disconnected printer is connected. The settings show the beginning of the certificate's fingerprint.
+
+### Changed
+
+- Me.Scan asks before it closes while something is running or not saved yet, also during an update.
+- Pages are no longer added to a PDF if that would remove its restrictions or its second password.
+- Adding pages to a PDF leaves out scripts, actions that start programs, and attached files, and says so before. Web links stay.
+- Exported JPEGs, and PDFs in the best quality, no longer contain comments or other data around the picture.
+- A hint appears for passwords with fewer than 8 characters.
+- Hands-free scanning stops after a blank page.
+- Disconnecting the printer also switches off scanning from the printer.
+- The search for printers says if several printers or unusually many devices answer.
+- Scans started at the printer: 30 in a row, then one per minute.
+- Clearer and more consistent texts in all ten languages. Percentages follow the Windows region.
+
+### Fixed
+
+Scans and documents
+
+- A sheet as large as the glass is now also straightened if it lies more than 8 degrees crooked, and cut to exactly A4 or Letter. A printed frame on the page is not mistaken for its rim.
+- Pages with a picture and text are no longer cut to the picture.
+- A scan is stored before it is straightened and cut, so a failure there can no longer lose it.
+- Damaged or partly lost sessions repair themselves. Those that cannot be opened stay in the list and say why, and lost pages are counted.
+- Deleting a session removes all of it or nothing.
+- A frame or black area that was not confirmed is no longer dropped silently.
+- Black areas leave no trace of what was under them. Before, faint shadows could remain in the pixels around them.
+- A manipulated PDF can no longer fill the memory or end the app when pages are added to it, and large pictures need far less memory when printed.
+- An unexpected fault in the background ends with a message instead of closing the app.
+- Unfinished files that a power failure left in the target folder are removed after a day.
+- Saved JPEGs contain their resolution, and saving works in folders with very long paths.
+
+Printing and the printer
+
+- Long print jobs are no longer cut off, not even while the printer waits for paper.
+- With several copies, the app waits for the printer between copies and says how many were printed if something goes wrong.
+- Printing a TIFF file prints all of its pages. The print view says why a PDF cannot be shown.
+- A cancelled copy is no longer printed.
+- A short network drop during a scan no longer starts a second scan.
+- The printer is found again even if another device has taken its old address, and forged replies can no longer hide it.
+- Connecting the printer works again right after it was disconnected or connected from another PC.
+- Silent devices in the network no longer keep the app from finding the printer again.
+- Other devices can no longer flood the screen with notices about the button on the printer, or hide the notice about a scan.
+- Away from home the tray searches for the printer less often.
+- Warnings about ink and the maintenance box are no longer repeated when a reply gets lost, and notices for the button on the printer appear in time.
+
+The app
+
+- Damaged settings are repaired as far as possible instead of being lost, and the printer stays set up.
+- Windows always fit on the screen, and the small panel has room for large text.
+- Starting Me.Scan again brings the open window to the front.
+- Screen readers read out page numbers and the handles of a frame.
+- The settings explain why the printer cannot find this PC in a public network.
+- Me.Scan no longer crashes while closing after it has drawn a PDF. This was not limited to the x64 version on ARM64.
+
+Installation and updates
+
+- Installing works again after an interrupted removal or update.
+- Files in the program folder that do not belong to Me.Scan are no longer deleted.
+- Removing also deletes the automatic start of all signed-in users.
+- After an administrator confirmed the installation for somebody else, Me.Scan no longer starts in the wrong account.
+- Clear messages if Me.Scan is open for another user, another installation is running, or a newer version is installed.
+- The installer that was checked is exactly the one that starts, even if somebody redirects its folder in between.
+- The daily search for updates reports a list of releases that fails the security check.
+- An outdated list of releases is reported instead of "This is the latest version".
+
+### Known issues
+
+- Printing, copying and cancelling were tested against a simulated printer. On paper, only the prototype was tried.
+- Installing, updating and removing were not tried again by hand with this version. If an update fails, download the installer from this page.
+- After it was connected with version 1.0.0, the printer may answer the button on the printer about 30 seconds late. Switching the printer off and on once helps.
+- Other devices in the same network can still imitate a press of the button on the printer. The page then stays on this PC, and a notice appears.
+- Text recognition is not available for Hindi.
+- The button on the printer needs a network that Windows treats as private.
+
 ## [1.0.0] - 2026-12-30
 
 The first release: everything the Epson ET-2950 can do over the network, in one small Windows app.
@@ -28,5 +111,6 @@ The first release: everything the Epson ET-2950 can do over the network, in one 
 - The button on the printer needs a network that Windows treats as private.
 - The x64 version on an ARM64 PC can crash while closing after it has drawn a PDF. Use the ARM64 version there.
 
-[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...dev
+[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.1...dev
+[1.0.1]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/philippfetzer/scan_app/releases/tag/v1.0.0

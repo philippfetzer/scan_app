@@ -1,5 +1,5 @@
 //! Small panel above the tray: state, ink and shortcuts. Closes when it loses the focus.
-use super::{art, home::*, parts::*};
+use super::{art, home::*, parts::*, place};
 use crate::{
     device::{self as machine, Condition},
     i18n::{self, t},
@@ -8,13 +8,10 @@ use crate::{
 use printer::CancelToken;
 use std::time::Duration;
 use windows_reactor::*;
-use windows_sys::Win32::{
-    Foundation::RECT,
-    UI::WindowsAndMessaging::{GetForegroundWindow, SPI_GETWORKAREA, SystemParametersInfoW},
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-const WIDTH: f64 = 372.0;
-const HEIGHT: f64 = 440.0;
+const WIDTH: f64 = 388.0;
+const HEIGHT: f64 = 448.0;
 
 pub enum Msg {
     Condition(Result<Condition, printer::Error>),
@@ -27,6 +24,13 @@ struct Panel {
     condition: Option<Result<Condition, String>>,
     was_active: bool,
     timer: Option<ComponentTimer>,
+    placement: WindowPlacement,
+}
+
+/// Larger for large text. Whatever still does not fit can be scrolled.
+fn placement() -> WindowPlacement {
+    let more = place::text_scale() - 1.0;
+    place::Room::primary().corner(WIDTH * (1.0 + 0.6 * more), HEIGHT * (1.0 + 0.5 * more), 12.0)
 }
 
 pub fn run() -> i32 {
@@ -36,30 +40,21 @@ pub fn run() -> i32 {
     i32::from(App::run_component::<Panel>(()).is_err())
 }
 
-fn position() -> ScreenPoint {
-    let mut r = RECT::default();
-    // SAFETY: `r` is valid for the call.
-    let dpi = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0);
-        windows_sys::Win32::UI::HiDpi::GetDpiForSystem()
-    };
-    let px = |v: f64| (v * f64::from(dpi) / 96.0) as i32;
-    ScreenPoint {
-        x: r.right - px(WIDTH + 28.0),
-        y: r.bottom - px(HEIGHT + 52.0),
-    }
-}
-
 impl Component for Panel {
     type Input = ();
     type Message = Msg;
 
     fn create(_: &(), c: &ComponentContext<Self>) -> Self {
-        c.spawn_background(|_| Msg::Condition(machine::condition(&CancelToken::new())));
+        c.spawn_background(|_| {
+            super::careful(Msg::Condition(super::printer_broken()), || {
+                Msg::Condition(machine::condition(&CancelToken::new()))
+            })
+        });
         Self {
             condition: None,
             was_active: false,
             timer: Some(c.set_timeout(Duration::from_millis(300), Msg::Watch)),
+            placement: placement(),
         }
     }
 
@@ -87,8 +82,7 @@ impl Component for Panel {
     fn view(&self, _: &(), k: &mut ViewContext<Self>) -> View {
         k.window_visuals(
             WindowVisuals::new()
-                .client_size(WIDTH, HEIGHT)
-                .initial_position(position())
+                .initial_placement(self.placement)
                 .minimizable(false)
                 .maximizable(false)
                 .always_on_top(true)
@@ -105,10 +99,14 @@ impl Component for Panel {
                 .padding(Thickness::xy(4.0, 12.0))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .resource_overrides(ResourceOverrides::new().set("ControlCornerRadius", CornerRadius::uniform(6.0)))
-                .content(StackPanel::new().spacing(8.0).children((
-                    sized_icon(glyph, 20.0).horizontal_alignment(HorizontalAlignment::Center),
-                    TextBlock::new().text(label).font_size(12.0),
-                )))
+                .content(
+                    StackPanel::new().spacing(8.0).children((
+                        sized_icon(glyph, 20.0).horizontal_alignment(HorizontalAlignment::Center),
+                        text(label)
+                            .font_size(12.0)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                    )),
+                )
                 .on_click(k.callback(move |()| Msg::Open(what)))
                 .grid_column(n)
         };
@@ -134,14 +132,8 @@ impl Component for Panel {
                 tanks(c, 50.0, 122.0),
             ),
         };
-        let content = Grid::new()
-            .rows([
-                GridLength::Auto,
-                GridLength::Auto,
-                GridLength::Auto,
-                GridLength::STAR,
-                GridLength::Auto,
-            ])
+        let main = Grid::new()
+            .rows([GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
             .children((
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::STAR])
@@ -171,13 +163,18 @@ impl Component for Panel {
                 divider().margin(Thickness::new(20.0, 18.0, 20.0, 18.0)).grid_row(2),
                 Border::new()
                     .content(ink)
-                    .margin(Thickness::xy(16.0, 0.0))
-                    .vertical_alignment(VerticalAlignment::Top)
+                    .margin(Thickness::new(16.0, 0.0, 16.0, 16.0))
                     .grid_row(3),
+            ));
+        let content = Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .children((
+                TitleBar::new().title(""),
+                ScrollViewer::new().content(main).grid_row(1),
                 Border::new()
                     .background(ThemeBrush::CardBackground)
                     .padding(Thickness::new(20.0, 8.0, 12.0, 8.0))
-                    .grid_row(4)
+                    .grid_row(2)
                     .content(
                         Grid::new()
                             .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
@@ -188,6 +185,8 @@ impl Component for Panel {
                             )),
                     ),
             ));
-        k.window_frame("", content)
+        // The name is for screen readers and the window list, the panel itself does not show it
+        k.window_title("Me.Scan");
+        content.into()
     }
 }

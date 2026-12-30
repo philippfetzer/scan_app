@@ -1,10 +1,7 @@
 //! Printing files and sessions, copying documents and cards.
 use super::{editor::PageSet, *};
 use document::{imaging, rendering};
-use printer::{
-    ipp,
-    printing::{self, Paper, PrintSettings, Raster},
-};
+use printer::printing::{self, Paper, PrintSettings, Raster};
 
 #[derive(Clone)]
 pub enum Source {
@@ -24,11 +21,24 @@ pub enum What {
     Card,
 }
 
-/// Picture of the first sheet with the number of pages. The number tells late answers apart.
+/// Picture of the first sheet with the number of pages, or why there is none. The number tells late answers apart.
 #[derive(Default)]
 pub struct Sheet {
     number: u64,
-    picture: Option<(EncodedImage, u32)>,
+    picture: Option<Result<(EncodedImage, u32), document::Error>>,
+    timer: Option<ComponentTimer>,
+}
+
+impl Sheet {
+    /// Draws after a pause, not with every letter of a password. Trying a password takes time on purpose.
+    pub(super) fn wait(&mut self, c: &Ctx) {
+        self.number = ticket();
+        self.timer = Some(c.set_timeout(Duration::from_millis(500), Msg::DrawSheet));
+    }
+
+    fn drawn(&self) -> Option<&(EncodedImage, u32)> {
+        self.picture.as_ref()?.as_ref().ok()
+    }
 }
 
 pub struct Form {
@@ -158,79 +168,76 @@ fn print(
     cancel: &CancelToken,
     tell: impl Fn(JobState),
 ) -> Result<(), String> {
-    for _ in 0..copies {
-        let paired = machine::paired().map_err(|e| i18n::printer_error(&e))?;
+    each_copy(copies, cancel, |follows| {
+        let paired = machine::paired()?;
         if paired.fingerprint != printer.fingerprint || paired.uuid != printer.uuid {
-            return Err(t("error-certificate").into());
+            return Err(printer::Error::UnknownCertificate {
+                found: paired.fingerprint,
+            });
         }
-        let (used, number) = machine::with_device(&printer, cancel, |p| {
-            printing::print(p, r, cancel).map(|id| (p.clone(), id))
-        })
-        .map_err(|e| {
-            config::log(&format!("print: {e}"));
-            if e == printer::Error::ReplyLost {
-                t("print-unknown").to_owned()
-            } else {
-                i18n::printer_error(&e)
-            }
+        let (used, state) = machine::with_device(&printer, cancel, |p| {
+            let mut context = printing::PrintContext {
+                cancel: cancel.clone(),
+                follows,
+                state: &mut |s| tell(s),
+                timeouts: printing::Timeouts::default(),
+            };
+            printing::print(p, r, &mut context).map(|s| (p.clone(), s))
         })?;
         printer = used;
-        let number = number.filter(|id| *id > 0).ok_or(t("print-unknown"))?;
-        let mut lost = 0;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(if printing::cancel_job(&printer, number).is_ok() {
-                    t("print-cancelled")
-                } else {
-                    t("print-unknown")
-                }
-                .into());
-            }
-            match ipp::job_state(&printer, number, cancel) {
-                Ok(JobState::Done) => break,
-                Ok(JobState::Cancelled) => return Err(t("print-cancelled").into()),
-                Ok(JobState::Failed) => return Err(t("print-failed").into()),
-                Ok(JobState::Unknown) => {
-                    lost += 1;
-                    if lost > 5 {
-                        return Err(t("print-unknown").into());
-                    }
-                }
-                Ok(s) => {
-                    lost = 0;
-                    tell(s);
-                }
-                Err(printer::Error::Cancelled) => continue,
-                // The job runs on without us. Never send it again on our own.
-                Err(_) => {
-                    lost += 1;
-                    if lost > 5 {
-                        return Err(t("print-unknown").into());
+        Ok(state)
+    })
+}
+
+/// Calls `one` for every copy, with `true` from the second one on. After a problem nothing more is printed, and the
+/// message says how many copies are done.
+fn each_copy(
+    copies: u32,
+    cancel: &CancelToken,
+    mut one: impl FnMut(bool) -> Result<JobState, printer::Error>,
+) -> Result<(), String> {
+    for done in 0..copies {
+        let problem = if done > 0 && cancel.is_cancelled() {
+            t("print-cancelled").to_owned()
+        } else {
+            match one(done > 0) {
+                Ok(JobState::Done) => continue,
+                Ok(JobState::Cancelled) | Err(printer::Error::Cancelled) => t("print-cancelled").into(),
+                Ok(JobState::Failed) => t("print-failed").into(),
+                Ok(_) => t("print-unknown").into(),
+                Err(e) => {
+                    config::log(&format!("print: {e}"));
+                    if e == printer::Error::ReplyLost {
+                        t("print-unknown").into()
+                    } else {
+                        i18n::printer_error(&e)
                     }
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
-        }
+        };
+        return Err(if done > 0 {
+            let (n, total) = (done.to_string(), copies.to_string());
+            tf("print-partly", &[("n", &n), ("total", &total), ("reason", &problem)])
+        } else {
+            problem
+        });
     }
     Ok(())
 }
 
 /// Draws the first sheet small, the same way as for the printer.
-fn first_sheet(source: &Source, password: &str, colour: bool) -> Option<(EncodedImage, u32)> {
+fn first_sheet(source: &Source, password: &str, colour: bool) -> document::Result<(EncodedImage, u32)> {
     const DPI: u32 = 72;
     let (w, h) = paper().pixels();
     let small = |v: usize| v as u32 * DPI / printing::DPI;
     let sheet = (small(w), small(h));
     let (i, pages) = match source {
         Source::File(path) => {
-            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty())).ok()?;
-            (f.sheet(0, sheet).ok()?, f.pages().ok()?)
+            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty()))?;
+            (f.sheet(0, sheet)?, f.pages()?)
         }
-        Source::Session(set) => (
-            super::editor::sheet_preview(set, sheet, DPI).ok()?,
-            set.pages.len() as u32,
-        ),
-        Source::Images(_) | Source::Card(..) => return None,
+        Source::Session(set) => (super::editor::sheet_preview(set, sheet, DPI)?, set.pages.len() as u32),
+        Source::Images(_) | Source::Card(..) => return Err(document::Error::NotFound),
     };
     let i = image::DynamicImage::ImageRgb8(i);
     let i = if colour {
@@ -238,7 +245,7 @@ fn first_sheet(source: &Source, password: &str, colour: bool) -> Option<(Encoded
     } else {
         image::DynamicImage::ImageLuma8(i.to_luma8())
     };
-    Some((EncodedImage::new(imaging::encode_jpeg(&i, 85).ok()?), pages))
+    Ok((EncodedImage::new(imaging::encode_jpeg(&i, 85)?), pages))
 }
 
 impl Main {
@@ -246,17 +253,22 @@ impl Main {
     pub(super) fn preview_sheet(&mut self, c: &Ctx) {
         let number = ticket();
         self.print.sheet.number = number;
+        self.print.sheet.timer = None;
         let Some(source) = self.print.source.clone() else {
             self.print.sheet.picture = None;
             return;
         };
         let (password, colour) = (self.print.password.clone(), self.print.colour);
-        c.spawn_background(move |_| Msg::Sheet(number, first_sheet(&source, &password, colour)));
+        c.spawn_background(move |_| {
+            careful(Msg::Sheet(number, document_broken()), || {
+                Msg::Sheet(number, first_sheet(&source, &password, colour))
+            })
+        });
     }
 
-    pub(super) fn sheet_ready(&mut self, number: u64, picture: Option<(EncodedImage, u32)>) {
+    pub(super) fn sheet_ready(&mut self, number: u64, picture: Result<(EncodedImage, u32), document::Error>) {
         if self.print.sheet.number == number {
-            self.print.sheet.picture = picture;
+            self.print.sheet.picture = Some(picture);
         }
     }
 
@@ -281,7 +293,7 @@ impl Main {
         let Some(printer) = self.settings.printer.as_ref().and_then(Paired::printer) else {
             return self.fail(t("error-unreachable"));
         };
-        if self.job.is_some() || self.scanning.is_some() {
+        if self.job.is_some() || self.scanning.is_some() || self.installing() {
             return;
         }
         self.notice = None;
@@ -299,11 +311,13 @@ impl Main {
             c.completion(),
         );
         c.spawn_background(move |_| {
-            Msg::Printed(raster(&source, &password, s, &cancel).and_then(|r| {
-                print(printer, &r, copies, &cancel, |s| {
-                    let _ = progress.clone().complete(Msg::PrintProgress(s));
-                })
-            }))
+            careful(Msg::Printed(Err(t("error-system").into())), || {
+                Msg::Printed(raster(&source, &password, s, &cancel).and_then(|r| {
+                    print(printer, &r, copies, &cancel, |s| {
+                        let _ = progress.clone().complete(Msg::PrintProgress(s));
+                    })
+                }))
+            })
         });
     }
 
@@ -337,14 +351,18 @@ impl Main {
         };
         let source = match &f.source {
             Some(Source::File(p)) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            Some(Source::Session(s)) => format!(
-                "{}  {}",
-                self.editor
+            Some(Source::Session(s)) => {
+                let name = self
+                    .editor
                     .as_ref()
-                    .map(|e| e.session.data.name.as_str())
-                    .unwrap_or_default(),
-                tf("print-session", &[("n", &s.pages.len().to_string())])
-            ),
+                    .map(|e| e.session.data.name.trim())
+                    .filter(|n| !n.is_empty());
+                format!(
+                    "{} \u{b7} {}",
+                    name.unwrap_or(t("tray-scan")),
+                    tf("pages", &[("n", &s.pages.len().to_string())])
+                )
+            }
             _ => t("print-choose").into(),
         };
         let free = self.job.is_none() && self.scanning.is_none() && self.settings.printer.is_some();
@@ -508,7 +526,7 @@ impl Main {
     fn summary(&self) -> String {
         let f = &self.print;
         let pages = match f.what {
-            What::Document => f.sheet.picture.as_ref().map(|p| p.1),
+            What::Document => f.sheet.drawn().map(|p| p.1),
             _ => Some(1),
         };
         let colour = t(if f.colour { "mode-colour" } else { "mode-grey" });
@@ -543,7 +561,7 @@ impl Main {
                     .into()
             })
             .collect();
-        let known = f.sheet.picture.as_ref().filter(|_| f.what == What::Document);
+        let known = f.sheet.drawn().filter(|_| f.what == What::Document);
         let picture = match (known, f.what) {
             (Some((i, _)), _) => Image::new()
                 .source_data(i.clone())
@@ -556,7 +574,12 @@ impl Main {
         };
         let caption = match known {
             Some((_, pages)) => tf("export-progress", &[("n", "1"), ("total", &pages.to_string())]),
-            None if f.what == What::Document => t("print-choose").to_owned(),
+            None if f.what == What::Document => match &f.sheet.picture {
+                Some(Err(e)) => i18n::document_error(e),
+                None if f.source.is_some() => t("loading"),
+                _ => t("print-choose"),
+            }
+            .to_owned(),
             None => t("sheet-example").to_owned(),
         };
         sheets.push(
@@ -578,5 +601,51 @@ impl Main {
                 )),
         )
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_tells_how_many_copies_are_done() {
+        let cancel = CancelToken::new();
+        let run = |results: &[Result<JobState, printer::Error>]| {
+            let (mut calls, mut left) = (Vec::new(), results.iter().cloned());
+            let r = each_copy(3, &cancel, |follows| {
+                calls.push(follows);
+                left.next().unwrap()
+            });
+            (r, calls)
+        };
+        let done = Ok(JobState::Done);
+        assert_eq!(
+            run(&[done.clone(), done.clone(), done.clone()]),
+            (Ok(()), vec![false, true, true])
+        );
+        let (r, calls) = run(&[done.clone(), done, Err(printer::Error::Busy)]);
+        let text = r.unwrap_err();
+        assert!(
+            text.contains('2') && text.contains('3') && text.contains(t("error-busy")),
+            "{text}"
+        );
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            run(&[Ok(JobState::Failed)]),
+            (Err(t("print-failed").into()), vec![false])
+        );
+        assert_eq!(run(&[Err(printer::Error::ReplyLost)]).0, Err(t("print-unknown").into()));
+        // The last page came out although the user cancelled: the remaining copies must not follow
+        let (r, calls) = {
+            let mut calls = 0;
+            let r = each_copy(3, &cancel, |_| {
+                calls += 1;
+                cancel.cancel();
+                Ok(JobState::Done)
+            });
+            (r, calls)
+        };
+        assert!(r.unwrap_err().contains('1') && calls == 1);
     }
 }

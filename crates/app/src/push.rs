@@ -6,7 +6,7 @@ use crate::{
 };
 use document::{
     export::{self, Quality},
-    files, imaging,
+    files,
     pdf::{self, Meta},
 };
 use printer::{CancelToken, escl::Area};
@@ -45,29 +45,32 @@ fn scan(target: &str) -> Result<String, String> {
         i18n::printer_error(&e)
     })?;
     // Always a new session, never the one that happens to be open. The page is safe from here on.
-    let mut session = store.create("").map_err(problem)?;
+    let (mut session, mut page) = store.keep(&scan.jpeg, 300).map_err(problem)?;
     let wish = Wish {
         profile: config::Profile::Document,
         ..Wish::of(&s)
     };
-    let (findings, mut steps) = wish.plan(&imaging::decode_reduced(&scan.jpeg, 1600).map_err(problem)?);
-    // The colours stay as they are. Whitening is a decision for the editor.
-    steps.clean = false;
-    let page = session
-        .insert(0, &scan.jpeg, 300, findings, steps, None)
-        .map_err(problem)?;
+    if let Some((findings, mut steps)) = wish.examine(&scan.jpeg, 300) {
+        // The colours stay as they are. Whitening is a decision for the editor.
+        steps.clean = false;
+        page.steps = steps.clone();
+        if let Err(e) = session.correct(&page.id, findings, steps) {
+            config::log(&format!("push correction: {e}"));
+        }
+    }
     let id = session.id();
     if target == "preview" {
         return Ok(format!("ok {id}"));
     }
     let file = || -> document::Result<bool> {
+        files::tidy(&s.target());
         let name = format::file_stamp(page.scanned, page.offset);
         if target == "jpeg" {
             files::save_unique(
                 &s.target(),
                 &name,
                 "jpg",
-                &export::picture(&scan.jpeg, &page.steps, false)?,
+                &export::picture(&scan.jpeg, &page.steps, 300, false)?,
             )?;
             return Ok(false);
         }
@@ -92,7 +95,10 @@ fn scan(target: &str) -> Result<String, String> {
         Err(document::Error::NoRecognition) => Ok(format!("language {id}")),
         Ok(false) => {
             session.data.exported = true;
-            session.save().map_err(problem)?;
+            // The file is there, only its mark in the list is missing
+            if let Err(e) = session.save() {
+                config::log(&format!("push scan: {e}"));
+            }
             Ok(format!("ok {id}"))
         }
         // The target folder may be full or offline: the page stays in the list of sessions

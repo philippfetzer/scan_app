@@ -16,6 +16,7 @@ fn main_state(label: &str) -> (Main, Store) {
         settings: Settings::default(),
         store: Some(st.clone()),
         tab: Tab::Scan,
+        room: place::Room::primary(),
         size: WindowSize {
             width: 1180.,
             height: 780.,
@@ -25,6 +26,12 @@ fn main_state(label: &str) -> (Main, Store) {
         checking: false,
         notice: None,
         dialog: None,
+        after: None,
+        leaving: None,
+        asked: false,
+        unreadable: false,
+        pc_name: None,
+        name_timer: None,
         searching: false,
         found: None,
         address: String::new(),
@@ -45,6 +52,7 @@ fn main_state(label: &str) -> (Main, Store) {
         rules: (0, None),
         update: Search::Idle,
         offer: None,
+        reopen: None,
         text_languages: vec![],
     };
     (m, st)
@@ -156,9 +164,7 @@ fn replacing_a_page_tracks_identity_after_reordering() {
             straighten: true,
             crop: true,
         },
-        analysis: None,
     };
-    target.analyse(&bytes).unwrap();
     let other = e.session.add(0, &bytes, 300).unwrap();
     assert_eq!(e.insert_scan(&target, &bytes).unwrap(), 1);
     assert_eq!(e.session.data.pages[0].id, other.id);
@@ -221,4 +227,125 @@ fn closing_flushes_pending_edits_and_rejects_stale_cleanup() {
     assert!(!s.data.exported);
     drop(s);
     std::fs::remove_dir_all(st.folder()).unwrap();
+}
+
+fn finish(m: Main, st: &Store) {
+    drop(m);
+    std::fs::remove_dir_all(st.folder()).unwrap();
+}
+
+#[test]
+fn a_placed_black_box_is_never_dropped_silently() {
+    let (mut m, st) = main_state("frame");
+    m.export = None;
+    let e = m.editor.as_mut().unwrap();
+    let bytes = e.session.original(&e.page().unwrap().id.clone()).unwrap();
+    e.session.add(1, &bytes, 300).unwrap();
+    e.open_frame(false);
+    let leaving: [fn() -> Msg; 6] = [
+        || Msg::OpenExport,
+        || Msg::CloseSession,
+        || Msg::Tab(Tab::Print),
+        || Msg::Request("print".into()),
+        || Msg::Edit(editor::Edit::Select(1)),
+        || Msg::Edit(editor::Edit::Tool(None)),
+    ];
+    for l in leaving {
+        assert!(m.guard(l()).is_none());
+        assert!(m.dialog.take() == Some(Dialog::Frame) && m.after.take().is_some());
+    }
+    assert!(!m.may_close(true) && m.dialog.take() == Some(Dialog::Frame));
+    // Nothing is lost here
+    assert!(m.guard(Msg::Tab(Tab::Scan)).is_some());
+    assert!(m.guard(Msg::Edit(editor::Edit::Select(0))).is_some());
+    // The next black box is only an offer
+    let e = m.editor.as_mut().unwrap();
+    e.apply().unwrap();
+    assert_eq!(e.page().unwrap().steps.redact.len(), 1);
+    for l in leaving {
+        assert!(m.guard(l()).is_some());
+    }
+    assert!(m.may_close(true));
+    // An unchanged cropping frame is none either
+    m.editor.as_mut().unwrap().open_frame(true);
+    assert!(m.guard(Msg::OpenExport).is_some());
+    finish(m, &st);
+}
+
+#[test]
+fn running_work_keeps_the_window_open() {
+    let (mut m, st) = main_state("closing");
+    // An export is running
+    assert_eq!(m.at_stake(), Some(closing::Stake::Running));
+    // The installer asks every half second, the user only once
+    assert!(!m.may_close(false) && m.dialog.take() == Some(Dialog::Close));
+    assert!(!m.may_close(false) && m.dialog.is_none());
+    assert!(!m.may_close(true) && m.dialog.take() == Some(Dialog::Close));
+    m.export = None;
+    assert!(m.may_close(true) && m.may_close(false));
+    m.scanning = Some((CancelToken::new(), Phase::Scanning));
+    assert!(!m.may_close(true));
+    m.scanning = None;
+    m.job = Some(PrintJob::new(CancelToken::new()));
+    assert!(!m.may_close(true));
+    m.job = None;
+    assert!(m.may_close(true));
+    // An edit is saved before closing
+    let e = m.editor.as_mut().unwrap();
+    e.session.data.name = "typed".into();
+    e.dirty = true;
+    assert!(m.may_close(false) && !m.editor.as_ref().unwrap().dirty);
+    finish(m, &st);
+}
+
+#[test]
+fn a_failure_ends_waiting_for_the_end() {
+    let (mut m, st) = main_state("waiting");
+    m.leaving = Some(closing::Leaving::Wait);
+    m.say(InfoBarSeverity::Informational, "still running", None);
+    assert_eq!(m.leaving, Some(closing::Leaving::Wait));
+    m.fail("disk full");
+    assert_eq!(m.leaving, None);
+    finish(m, &st);
+}
+
+#[test]
+fn undo_disappears_with_its_session() {
+    let (mut m, st) = main_state("undo");
+    m.say(InfoBarSeverity::Informational, "removed", Some(Action::Undo));
+    assert!(m.close_session());
+    assert!(m.notice.is_none());
+    finish(m, &st);
+}
+
+#[test]
+fn nothing_starts_while_the_installer_runs() {
+    let (mut m, st) = main_state("installer");
+    assert!(!m.installing() && m.notice.is_none());
+    m.update = Search::Installing;
+    assert!(m.installing() && m.notice.is_some());
+    finish(m, &st);
+}
+
+#[test]
+fn a_new_page_is_corrected_before_the_window_closes() {
+    let (mut m, st) = main_state("examining");
+    m.export = None;
+    let e = m.editor.as_mut().unwrap();
+    let bytes = e.session.original(&e.page().unwrap().id.clone()).unwrap();
+    let target = editor::Target {
+        purpose: Purpose::NewPage,
+        session: Some(e.session.id()),
+        page: None,
+        dpi: 300,
+        wish: crate::correct::Wish {
+            profile: config::Profile::Document,
+            straighten: true,
+            crop: true,
+        },
+    };
+    e.insert_scan(&target, &bytes).unwrap();
+    assert!(e.is_examining());
+    assert!(m.may_close(false) && !m.editor.as_ref().unwrap().is_examining());
+    finish(m, &st);
 }

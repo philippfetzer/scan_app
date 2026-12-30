@@ -2,15 +2,17 @@
 #![windows_subsystem = "windows"]
 mod dialog;
 
-use setup::{REMOVER, archive, install, texts, windows_parts as system};
+use setup::{PROGRAM, REMOVER, archive, install, is_older, texts, windows_parts as system};
 use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
+    io::{Error, ErrorKind, Result},
+    path::Path,
+    process::exit,
     time::Duration,
 };
 use windows_sys::Win32::System::LibraryLoader::*;
 
 const PATIENCE: Duration = Duration::from_secs(60);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn content() -> Option<&'static [u8]> {
     // SAFETY: a resource stays in memory as long as the program runs.
@@ -24,29 +26,29 @@ fn content() -> Option<&'static [u8]> {
     }
 }
 
-fn target() -> PathBuf {
-    std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from)
-        .join(setup::NAME)
-}
-
-fn run_install(d: &[u8], target: &Path) -> std::io::Result<()> {
+fn run_install(d: &[u8], target: &Path) -> Result<()> {
     let files = archive::unpack(d)?;
     install::install(target, &files, PATIENCE)?;
     // The compressed files take about a third
     let size = files.iter().map(|f| f.1.len() as u64).sum::<u64>() / 3;
-    system::register(target, env!("CARGO_PKG_VERSION"), size)
+    system::register(target, VERSION, size)
 }
 
-fn run_remove(target: &Path) -> std::io::Result<()> {
-    let own = std::env::current_exe().ok().filter(|p| p.parent() == Some(target));
-    install::remove(target, own.as_deref(), PATIENCE)?;
-    system::unregister(target);
-    if own.is_some() {
-        system::remove_folder_later(target);
+/// Whether this program lies in the folder it is about to remove
+fn is_inside(target: &Path) -> bool {
+    let own = std::env::current_exe().and_then(|p| p.parent().unwrap_or(&p).canonicalize());
+    matches!((own, target.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn text_for(e: &Error) -> &'static str {
+    match e.kind() {
+        ErrorKind::ResourceBusy => "busy",
+        ErrorKind::WouldBlock => "other-user",
+        ErrorKind::AlreadyExists if e.raw_os_error().is_none() => "foreign",
+        ErrorKind::StorageFull => "disk-full",
+        ErrorKind::InvalidData => "damaged",
+        _ => "failed",
     }
-    Ok(())
 }
 
 fn main() {
@@ -54,31 +56,54 @@ fn main() {
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
     let mode = std::env::args().nth(1).unwrap_or_default();
     let (quiet, update) = (mode == "--quiet", mode == "--update");
-    let texts = texts::Texts::load();
-    let fail = |key: &str| -> ! {
+    let mut texts = texts::Texts::load();
+    let fail = |texts: &texts::Texts, key: &str| -> ! {
         if !quiet {
-            dialog::error(&texts, key);
+            dialog::error(texts, key);
         }
-        std::process::exit(1)
+        exit(1)
     };
     if !system::is_windows_11() {
-        fail("needs-windows-11");
+        fail(&texts, "needs-windows-11");
     }
-    if !system::claim() {
-        std::process::exit(1);
-    }
-    let (content, target) = (content(), target());
-    if content.is_none() && std::env::current_exe().is_ok_and(|p| !p.ends_with(REMOVER)) {
-        fail("damaged");
+    let Ok(target) = system::program_files().map(|p| p.join(setup::NAME)) else {
+        fail(&texts, "failed")
+    };
+    // Stays open until the end
+    let _claim = match system::claim(&target) {
+        Ok(Some(file)) => file,
+        Ok(None) => fail(&texts, "running"),
+        Err(e) => fail(&texts, text_for(&e)),
+    };
+    let content = content();
+    let is_remover = |p: &Path| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(REMOVER));
+    if content.is_none() && std::env::current_exe().is_ok_and(|p| !is_remover(&p)) {
+        fail(&texts, "damaged");
     }
     let action = if content.is_some() { "install" } else { "remove" };
-    if !quiet && !update && !dialog::ask(&texts, action) {
+    let mut question = action;
+    if content.is_some()
+        && target.join(PROGRAM).is_file()
+        && let Some(installed) = system::installed_version().filter(|v| is_older(VERSION, v))
+    {
+        texts.set("{installed}", installed);
+        if quiet || update {
+            fail(&texts, "older");
+        }
+        question = "downgrade";
+    }
+    if !quiet && !update && !dialog::ask(&texts, question) {
         return;
     }
+    let inside = content.is_none() && is_inside(&target);
     let folder = target.clone();
     let work = move || match content {
         Some(d) => run_install(d, &folder),
-        None => run_remove(&folder),
+        None => {
+            install::remove(&folder, inside, PATIENCE)?;
+            system::unregister(&folder);
+            Ok(())
+        }
     };
     let result = if quiet {
         work()
@@ -86,20 +111,27 @@ fn main() {
         dialog::working(&texts, action, work)
     };
     match result {
+        Ok(()) if content.is_none() => {
+            if !quiet {
+                dialog::done(&texts, "removed");
+            }
+            // Only now, because this program has to end soon for it
+            if inside {
+                system::remove_folder_later(&target);
+            }
+        }
         Ok(()) if quiet => {}
-        Ok(()) if content.is_some() => system::start(&target),
-        Ok(()) => dialog::done(&texts),
+        Ok(()) if system::is_own_desktop() => system::start(&target),
+        Ok(()) => dialog::done(&texts, "installed"),
         Err(e) => {
             // The old version goes on as if nothing had happened
-            if update {
+            if update && system::is_own_desktop() {
                 system::start(&target);
             }
-            fail(match e.kind() {
-                ErrorKind::ResourceBusy => "busy",
-                ErrorKind::StorageFull => "disk-full",
-                ErrorKind::InvalidData => "damaged",
-                _ => "failed",
-            })
+            if e.kind() == ErrorKind::AlreadyExists {
+                texts.set("{folder}", e.to_string());
+            }
+            fail(&texts, text_for(&e))
         }
     }
 }

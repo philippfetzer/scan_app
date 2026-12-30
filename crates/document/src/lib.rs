@@ -5,11 +5,15 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
+mod active;
 mod apartment;
 pub mod detect;
 pub mod export;
 pub mod files;
+pub mod guard;
+mod hiding;
 pub mod imaging;
+mod jpeg;
 pub mod pdf;
 pub mod recognition;
 pub mod rendering;
@@ -34,6 +38,8 @@ pub enum Error {
     Newer,
     PdfDamaged,
     PasswordNeeded,
+    /// Adding pages would take protection away from this PDF.
+    Restricted,
     /// PDF/A does not allow passwords.
     PasswordWithArchive,
     /// Windows has no text recognition for this language.
@@ -82,6 +88,7 @@ impl From<lopdf::Error> for Error {
         match e {
             lopdf::Error::IO(e) => e.into(),
             lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_) => Self::PasswordNeeded,
+            lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }) => Self::TooLarge,
             _ => Self::PdfDamaged,
         }
     }
