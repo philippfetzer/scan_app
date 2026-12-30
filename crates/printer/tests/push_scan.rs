@@ -6,15 +6,16 @@ use printer::{
     push_scan::{PushEvent, PushRequest, PushService, Target, Throttle, answer_search, clean_name, parse_push},
 };
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 const PRINTER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 
 fn free_address() -> SocketAddr {
-    let u = UdpSocket::bind((PRINTER, 0)).unwrap();
-    u.local_addr().unwrap()
+    // Windows reserves blocks of 100 TCP ports for itself, so a free UDP port is often no free TCP port
+    let l = TcpListener::bind((PRINTER, 0)).unwrap();
+    l.local_addr().unwrap()
 }
 
 fn service(throttle: &Throttle) -> (PushService, Receiver<PushEvent>, SocketAddr) {

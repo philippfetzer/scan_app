@@ -35,9 +35,10 @@ const WM_NOTICE: u32 = WM_APP + 2;
 const POLL: Duration = Duration::from_secs(6 * 3600);
 /// Windows reports network changes and the service reports its own end, so this only catches what both miss
 const CHECK: Duration = Duration::from_secs(300);
-/// Search for a printer that does not answer: first and longest pause
+/// Search for a printer that does not answer: first and longest pause. Away from home the search would run all day,
+/// and coming home changes the network, which starts again with the first pause.
 const RETRY: Duration = Duration::from_secs(20);
-const MOST: Duration = Duration::from_secs(120);
+const MOST: Duration = Duration::from_secs(1800);
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static NOTICE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
@@ -298,10 +299,16 @@ impl Keeper {
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
             while let Ok(e) = receiver.recv() {
                 match e {
+                    // On a thread of its own, so that other events are not reported only after the scan
                     PushEvent::Pressed(target, permit) => {
-                        pressed(window, target);
-                        drop(permit);
-                        tell(Event::Poll);
+                        let scan = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                            pressed(window, target);
+                            drop(permit);
+                            tell(Event::Poll);
+                        });
+                        if scan.is_err() {
+                            notify(window, t("push-failed"), t("error-system"), "");
+                        }
                     }
                     PushEvent::Discarded(_) => notify(window, t("push-title"), t("push-discarded"), ""),
                     PushEvent::Stopped => tell(Event::Changed),
@@ -341,7 +348,7 @@ impl Keeper {
                 (_, true) => CHECK,
                 _ => POLL,
             };
-            retry = if ready { RETRY } else { (retry * 2).min(MOST) };
+            retry = if ready { RETRY } else { longer(retry) };
             if Instant::now() >= look
                 && updates::is_due()
                 && let Some(version) = shell::run_task(&["--check-update"]).filter(|v| !v.is_empty())
@@ -453,7 +460,7 @@ impl Keeper {
             };
             notify(self.window, t("warning-title"), &all, "device");
         }
-        let now: BTreeMap<String, u8> = found.into_iter().map(|(k, l, _)| (k, l)).collect();
+        let now = still_known(&self.known, &found, &c);
         if now != self.known {
             self.known = now;
             if let Ok(t) = serde_json::to_vec(&self.known) {
@@ -462,6 +469,24 @@ impl Keeper {
         }
         true
     }
+}
+
+fn longer(pause: Duration) -> Duration {
+    (pause * 2).min(MOST)
+}
+
+/// The problems to remember. One that the printer says nothing about this time, for example because a packet got lost,
+/// stays known. Otherwise it would be announced again.
+fn still_known(old: &BTreeMap<String, u8>, found: &[(String, u8, String)], c: &Condition) -> BTreeMap<String, u8> {
+    let silent = |problem: &str| match problem.strip_prefix("ink ") {
+        Some(name) => !c.status.ink.iter().any(|i| i.name == name && i.percent.is_some()),
+        None => c.maintenance == MaintenanceBox::Unknown,
+    };
+    old.iter()
+        .filter(|(k, _)| silent(k))
+        .map(|(k, level)| (k.clone(), *level))
+        .chain(found.iter().map(|(k, level, _)| (k.clone(), *level)))
+        .collect()
 }
 
 /// Does the paired printer answer at this address with its certificate?
@@ -518,5 +543,50 @@ fn pressed(window: usize, target: Target) {
         Some(("kept", id)) => notify(window, t("push-kept"), t("push-kept-text"), &format!("session:{id}")),
         Some(("error", text)) => notify(window, t("push-failed"), text, ""),
         _ => notify(window, t("push-failed"), t("error-system"), ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use printer::ipp::{Ink, PrinterState, Status};
+
+    fn condition(percent: Option<u8>, maintenance: MaintenanceBox) -> Condition {
+        Condition {
+            status: Status {
+                state: PrinterState::Idle,
+                accepts_jobs: true,
+                reasons: Vec::new(),
+                ink: vec![Ink {
+                    name: "Black".into(),
+                    percent,
+                }],
+                paper: None,
+            },
+            maintenance,
+        }
+    }
+
+    #[test]
+    fn a_missing_value_does_not_repeat_a_warning() {
+        let check = |old: &BTreeMap<String, u8>, c: &Condition| still_known(old, &problems(c), c);
+        let bad = condition(Some(10), MaintenanceBox::NearlyFull);
+        let known = check(&BTreeMap::new(), &bad);
+        assert_eq!(known.len(), 2);
+        assert_eq!(check(&known, &condition(None, MaintenanceBox::Unknown)), known);
+        // Refilled and replaced
+        assert!(check(&known, &condition(Some(90), MaintenanceBox::Good)).is_empty());
+        let worse = check(&known, &condition(Some(3), MaintenanceBox::Unknown));
+        assert_eq!(worse.into_values().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn search_becomes_rare() {
+        let pauses: Vec<Duration> = std::iter::successors(Some(RETRY), |p| Some(longer(*p)))
+            .take(100)
+            .collect();
+        assert!(pauses[..4].iter().sum::<Duration>() <= Duration::from_secs(300));
+        assert!(pauses.iter().sum::<Duration>() > Duration::from_secs(40 * 3600));
+        assert_eq!(pauses[99], Duration::from_secs(1800));
     }
 }

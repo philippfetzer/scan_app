@@ -139,6 +139,7 @@ print-best-text = Slower, uses more ink
 print-done = Printed.
 print-cancelled = Printing was cancelled.
 print-failed = The printer could not finish the job.
+print-partly = Copies printed: {n} of {total}. {reason}
 print-too-long = At most {n} pages can be printed at once.
 print-preparing = Preparing …
 print-waiting = The printer is getting ready …

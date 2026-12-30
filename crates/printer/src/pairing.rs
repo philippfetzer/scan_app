@@ -1,8 +1,13 @@
 //! Setup and finding the printer again. This is the only place that accepts a new fingerprint.
 use crate::{CancelToken, Error, Ports, Printer, Result, discovery, escl, ipp, net::Deadline, tls};
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    time::{Duration, Instant},
+};
 
 const MODEL: &str = "ET-2950";
+/// Forged replies can suggest many dead addresses
+const SEARCH: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pairing {
@@ -11,7 +16,7 @@ pub struct Pairing {
 }
 
 /// Reads the certificate on all three ports, then asks for model and identifier.
-/// The app shows the result and stores it only after the user agrees.
+/// The user has chosen this device, so the app stores the result right away. From then on only this certificate counts.
 pub fn pair(ip: Ipv4Addr, ports: Ports, cancel: &CancelToken) -> Result<Pairing> {
     let read_fingerprint = |port| tls::fingerprint(ip, port, &Deadline::new(Duration::from_secs(10), cancel));
     let fingerprint = read_fingerprint(ports.https)?;
@@ -43,9 +48,8 @@ pub fn pair(ip: Ipv4Addr, ports: Ports, cancel: &CancelToken) -> Result<Pairing>
 pub fn find_again(printer: &Printer, cancel: &CancelToken) -> Result<Printer> {
     from_suggestions(
         printer,
-        discovery::discover(Duration::from_secs(3), cancel)?
+        discovery::find(&printer.uuid, Duration::from_secs(3), cancel)?
             .into_iter()
-            .filter(|v| v.uuid == printer.uuid)
             .map(|v| v.ip),
         cancel,
     )
@@ -57,7 +61,8 @@ pub fn from_suggestions(
     cancel: &CancelToken,
 ) -> Result<Printer> {
     let mut last = Error::Unreachable;
-    for ip in addresses {
+    let start = Instant::now();
+    for ip in addresses.into_iter().take_while(|_| start.elapsed() < SEARCH) {
         let candidate = Printer { ip, ..printer.clone() };
         match tls::connect(
             &candidate,
