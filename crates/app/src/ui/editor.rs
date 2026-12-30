@@ -93,6 +93,10 @@ pub struct Editor {
     running: bool,
     /// `true` cuts, `false` blackens
     tool: Option<(bool, Frame)>,
+    /// The frame was placed by the user, not just offered
+    placed: bool,
+    /// Page on the screen when the scan started
+    watched: Option<String>,
     drag: Option<(Grip, f64, f64, Frame)>,
     undo: Option<(usize, Page)>,
     pub hands_free: bool,
@@ -122,6 +126,8 @@ impl Editor {
             generation: 0,
             running: false,
             tool: None,
+            placed: false,
+            watched: None,
             drag: None,
             undo: None,
             hands_free: false,
@@ -141,6 +147,77 @@ impl Editor {
 
     pub fn page(&self) -> Option<&Page> {
         self.session.data.pages.get(self.selected)
+    }
+
+    pub fn last_is_blank(&self) -> bool {
+        self.session.data.pages.last().is_some_and(|p| p.blank)
+    }
+
+    pub fn is_cutting(&self) -> bool {
+        matches!(self.tool, Some((true, _)))
+    }
+
+    /// The user has placed a frame or black box and might think that it already counts.
+    pub fn unconfirmed(&self) -> bool {
+        self.tool.is_some() && self.placed
+    }
+
+    /// Whether this edit would drop the open frame without the user having said so
+    pub fn leaves_frame(&self, edit: &Edit) -> bool {
+        match edit {
+            Edit::Select(n) => *n != self.selected && *n < self.session.data.pages.len(),
+            // "Cancel" for a frame is clear, "Done" for a black box is not
+            Edit::Tool(None) => !self.is_cutting(),
+            _ => false,
+        }
+    }
+
+    /// Applies the open frame.
+    pub fn apply(&mut self) -> document::Result<()> {
+        let n = self.selected;
+        if let (Some((cut, f)), Some(p)) = (self.tool, self.session.data.pages.get_mut(n)) {
+            if cut {
+                p.steps.crop = (f != [0.0, 0.0, 1.0, 1.0]).then_some(f);
+                self.tool = None;
+            } else {
+                // The tool stays open for the next place
+                if p.steps.redact.is_empty() {
+                    p.steps.mask_angle = p.steps.angle;
+                }
+                p.steps.redact.push(f);
+                self.tool = Some((false, moved(f, (0, 0), 0.0, f[3] - f[1] + 0.02)));
+            }
+            self.placed = false;
+            self.dirty = true;
+            self.session.data.exported = false;
+        }
+        self.flush()
+    }
+
+    pub fn open_frame(&mut self, cut: bool) {
+        let crop = self.page().and_then(|p| p.steps.crop);
+        self.tool = Some(if cut {
+            (true, crop.unwrap_or([0.0, 0.0, 1.0, 1.0]))
+        } else {
+            (false, [0.3, 0.4, 0.7, 0.46])
+        });
+        // The first black box already covers something, so it counts as placed
+        self.placed = !cut;
+    }
+
+    pub fn confirm(&mut self, c: &Ctx) -> document::Result<()> {
+        let r = self.apply();
+        self.refresh(c);
+        r
+    }
+
+    pub fn discard_frame(&mut self, c: &Ctx) {
+        self.tool = None;
+        self.refresh(c);
+    }
+
+    pub fn scan_started(&mut self) {
+        self.watched = self.page().map(|p| p.id.clone());
     }
 
     /// Everything needed to read the pages outside of the window's thread
@@ -188,9 +265,12 @@ impl Editor {
     }
 
     pub fn add(&mut self, scan: &Scan, target: &Target, can_continue: bool, c: &Ctx) -> document::Result<()> {
+        // Whoever has gone to another page or opened a frame meanwhile is not disturbed
+        let watching = self.tool.is_none() && self.page().map(|p| &p.id) == self.watched.as_ref();
         let at = self.insert_scan(target, &scan.jpeg)?;
-        self.tool = None;
-        self.selected = at.min(self.session.data.pages.len().saturating_sub(1));
+        if watching {
+            self.selected = at;
+        }
         if self.hands_free && can_continue && target.purpose != Purpose::Replace {
             self.tick_id = ticket();
             self.countdown = Some(PAUSE);
@@ -516,60 +596,40 @@ impl Main {
                 }
             }
             Edit::Tool(tool) => {
-                let crop = e.page().and_then(|p| p.steps.crop);
                 e.original = false;
                 e.zoom = 1.0;
-                e.tool = tool.map(|cut| {
-                    (
-                        cut,
-                        if cut {
-                            crop.unwrap_or([0.0, 0.0, 1.0, 1.0])
-                        } else {
-                            [0.3, 0.4, 0.7, 0.46]
-                        },
-                    )
-                });
+                match tool {
+                    Some(cut) => e.open_frame(cut),
+                    None => e.tool = None,
+                }
                 e.refresh(c);
             }
             Edit::Apply => {
                 if !e.preview_ready() {
                     return;
                 }
-                let n = e.selected;
-                if let (Some((cut, f)), Some(p)) = (e.tool, e.session.data.pages.get_mut(n)) {
-                    if cut {
-                        p.steps.crop = (f != [0.0, 0.0, 1.0, 1.0]).then_some(f);
-                        e.tool = None;
-                    } else {
-                        // The tool stays open for the next place
-                        if p.steps.redact.is_empty() {
-                            p.steps.mask_angle = p.steps.angle;
-                        }
-                        p.steps.redact.push(f);
-                        e.tool = Some((false, moved(f, (0, 0), 0.0, f[3] - f[1] + 0.02)));
-                    }
-                    e.dirty = true;
-                    e.session.data.exported = false;
-                    problem = e.flush().err();
-                    e.refresh(c);
-                }
+                problem = e.confirm(c).err();
             }
             Edit::Press(g, i) => {
                 if let (Some(true), Some((_, f))) = (i.capture_succeeded, e.tool) {
                     e.drag = Some((g, i.window_x, i.window_y, f));
+                    e.placed |= !e.is_cutting();
                 }
             }
             Edit::Drag(i) => {
                 let size = e.shown.as_ref().map_or((1, 1), |s| s.size);
                 if let (Some((g, x, y, f)), Some(tool)) = (e.drag, &mut e.tool) {
                     let (w, h) = fit(size, area);
-                    tool.1 = moved(f, g, ((i.window_x - x) / w) as f32, ((i.window_y - y) / h) as f32);
+                    let new = moved(f, g, ((i.window_x - x) / w) as f32, ((i.window_y - y) / h) as f32);
+                    e.placed |= new != tool.1;
+                    tool.1 = new;
                 }
             }
             Edit::Release => e.drag = None,
             Edit::Nudge(g, x, y) => {
                 if let Some(tool) = &mut e.tool {
                     tool.1 = moved(tool.1, g, x, y);
+                    e.placed = true;
                 }
             }
             Edit::HandsFree(on) => {
@@ -839,9 +899,10 @@ impl Main {
                     )),
             );
         let ids: Vec<Key> = e.session.data.pages.iter().map(|p| Key::from(p.id.as_str())).collect();
-        let strip = ListView::new()
+        // The entries of a `ListView` cannot have a name for screen readers, those of a `GridView` can
+        let strip = GridView::new()
             .automation_name(t("page-strip"))
-            .selection_mode(ListViewSelectionMode::Single)
+            .margin(Thickness::new(4.0, 6.0, 0.0, 0.0))
             .can_reorder_items(true)
             .can_drag_items(true)
             .allow_drop(true)
@@ -852,7 +913,7 @@ impl Main {
                     keys.iter().filter_map(|x| ids.iter().position(|i| i == x)).collect(),
                 ))
             }))
-            .items(e.session.data.pages.iter().enumerate().map(|(n, p)| {
+            .keyed_items(e.session.data.pages.iter().enumerate().map(|(n, p)| {
                 let number = (n + 1).to_string();
                 let mut parts: Vec<View> = Vec::new();
                 if let Some((_, i)) = e.thumbs.get(&p.id).filter(|(steps, _)| steps == &p.steps) {
@@ -871,17 +932,26 @@ impl Main {
                             .into(),
                     );
                 }
-                let label = if p.blank {
-                    format!("{number} \u{b7} {}", t("page-blank"))
-                } else {
-                    number.clone()
-                };
+                let mut name = tf("page", &[("n", &number)]);
+                let mut label = number;
+                if p.blank {
+                    for s in [&mut name, &mut label] {
+                        s.push_str(" \u{b7} ");
+                        s.push_str(t("page-blank"));
+                    }
+                }
                 parts.push(faint(label).horizontal_alignment(HorizontalAlignment::Center).into());
-                DataItem::new(p.id.as_str(), tf("page", &[("n", &number)])).content(
-                    StackPanel::new()
-                        .spacing(2.0)
-                        .margin(Thickness::xy(0.0, 6.0))
-                        .children(parts),
+                // All entries are as high as the first one, so each has room for the largest picture
+                keyed(
+                    p.id.as_str(),
+                    GridViewItem::new().automation_name(name).content(
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .width(STRIP - 28.0)
+                            .height(132.0)
+                            .vertical_alignment(VerticalAlignment::Bottom)
+                            .children(parts),
+                    ),
                 )
             }));
         let mut middle: Vec<View> = vec![self.preview(e, k)];
@@ -934,7 +1004,7 @@ impl Main {
             .content(
                 row((
                     step("\u{e738}", t("zoom-out"), zoom / 1.25, zoom > 1.0),
-                    text(format!("{:.0} %", zoom * 100.0))
+                    text(format::percent((zoom * 100.0).round() as u32))
                         .font_size(12.0)
                         .width(44.0)
                         .vertical_alignment(VerticalAlignment::Center),
@@ -1237,6 +1307,20 @@ fn fit(size: (u32, u32), area: (f64, f64)) -> (f64, f64) {
     (w * k, h * k)
 }
 
+fn grip_name(g: Grip) -> &'static str {
+    t(match g {
+        (-1, -1) => "frame-top-left",
+        (0, -1) => "frame-top",
+        (1, -1) => "frame-top-right",
+        (-1, 0) => "frame-left",
+        (1, 0) => "frame-right",
+        (-1, 1) => "frame-bottom-left",
+        (0, 1) => "frame-bottom",
+        (1, 1) => "frame-bottom-right",
+        _ => "frame-move",
+    })
+}
+
 /// Frame with grips for mouse, touch and arrow keys
 fn frame_views(cut: bool, f: Frame, w: f64, h: f64, k: &ViewContext<Main>) -> Vec<View> {
     let [l, t0, r, b] = f.map(f64::from);
@@ -1324,7 +1408,7 @@ fn frame_views(cut: bool, f: Frame, w: f64, h: f64, k: &ViewContext<Main>) -> Ve
             };
             // Large invisible area, small visible grip
             v.push(
-                grip((x, y), t("frame-edge"))
+                grip((x, y), grip_name((x, y)))
                     .width(28.0)
                     .height(28.0)
                     .background(Color::argb(1, 255, 255, 255))

@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     Foundation::*,
     System::{Registry::*, Threading::*},
     UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
-    UI::WindowsAndMessaging::SW_SHOWNORMAL,
+    UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -144,12 +144,14 @@ pub fn is_running(id: u32) -> bool {
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Me.Scan";
+/// What the user has set for the same entry in Task Manager or in the Windows settings
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 pub fn autostart() -> bool {
-    let mut size = 0u32;
-    // SAFETY: only asks whether the value exists.
+    let (mut size, mut choice, mut length) = (0u32, [0u8; 12], 12u32);
+    // SAFETY: only asks whether the first value exists. The buffer for the second is as long as stated.
     unsafe {
-        RegGetValueW(
+        let there = RegGetValueW(
             HKEY_CURRENT_USER,
             wide(RUN_KEY).as_ptr(),
             wide(RUN_NAME).as_ptr(),
@@ -157,8 +159,23 @@ pub fn autostart() -> bool {
             null_mut(),
             null_mut(),
             &raw mut size,
-        ) == ERROR_SUCCESS
+        ) == ERROR_SUCCESS;
+        let chosen = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(APPROVED_KEY).as_ptr(),
+            wide(RUN_NAME).as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            choice.as_mut_ptr().cast(),
+            &raw mut length,
+        ) == ERROR_SUCCESS;
+        there && !(chosen && switched_off(choice))
     }
+}
+
+/// Windows writes an odd number at the start for entries that the user has switched off.
+fn switched_off(choice: [u8; 12]) -> bool {
+    choice[0] & 1 == 1
 }
 
 pub fn set_autostart(on: bool) {
@@ -167,6 +184,8 @@ pub fn set_autostart(on: bool) {
     // SAFETY: all texts end with a zero, the length includes it.
     unsafe {
         if on {
+            // Otherwise an entry that was switched off in Task Manager would stay off
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(APPROVED_KEY).as_ptr(), wide(RUN_NAME).as_ptr());
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 wide(RUN_KEY).as_ptr(),
@@ -198,11 +217,19 @@ fn elevated(program: &Path, args: &str) -> Option<HANDLE> {
     (ok != 0 && !info.hProcess.is_null()).then_some(info.hProcess)
 }
 
+/// Waits for the end of the program. `false` if the user declines or the program fails.
 pub fn run_as_administrator(program: &Path, args: &str) -> bool {
-    elevated(program, args)
-        // SAFETY: closed exactly once.
-        .map(|h| unsafe { CloseHandle(h) })
-        .is_some()
+    let Some(h) = elevated(program, args) else {
+        return false;
+    };
+    let mut code = 1;
+    // SAFETY: the handle is closed once.
+    unsafe {
+        WaitForSingleObject(h, INFINITE);
+        GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+    }
+    code == 0
 }
 
 /// Asks for administrator rights and sets up the firewall rule. Returns whether the rule is in place.
@@ -342,6 +369,13 @@ pub fn claim(name: &str) -> bool {
     }
 }
 
+/// Lets the window that is already open come to the front. Windows allows that only to the process the user has just
+/// started, which is this one.
+pub fn allow_front() {
+    // SAFETY: only passes on our own right.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
 /// Hands a request to the window that is already open.
 pub fn send_request(what: &str) {
     if document::files::replace(&config::data_folder().join("request.txt"), what.as_bytes()).is_ok() {
@@ -359,4 +393,19 @@ pub fn take_request() -> String {
 /// Tells the tray process that settings have changed.
 pub fn settings_changed() {
     Signal::new("Settings").set();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn autostart_respects_task_manager() {
+        let entry = |first| {
+            let mut e = [0u8; 12];
+            e[0] = first;
+            e
+        };
+        assert!(!switched_off(entry(2)) && !switched_off(entry(6)));
+        assert!(switched_off(entry(3)) && switched_off(entry(7)));
+    }
 }

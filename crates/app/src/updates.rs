@@ -2,7 +2,7 @@
 use crate::{config, shell};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use update::{Error, Source, is_newer};
+use update::{Error, Ready, Source, is_newer};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const DAY: i64 = 24 * 3600 * 1000;
@@ -93,20 +93,28 @@ pub fn skip() {
     s.save();
 }
 
-/// Downloads, checks and starts the installer. It closes the app and opens it again.
-pub fn install(session: Option<String>) -> Result<(), Error> {
+/// Downloads and checks the installer.
+pub fn download() -> Result<Ready, Error> {
     let source = Source::default();
     let m = source.check(CURRENT)?.ok_or(Error::Offline)?;
-    let ready = source.download(&m, &folder())?;
-    let mut s = State::load();
-    s.reopen = session.unwrap_or_default();
-    s.save();
-    // `ready` keeps the file locked until Windows has started it
+    source.download(&m, &folder())
+}
+
+/// Starts the installer, which closes the app and opens it again. Returns only if that does not happen.
+/// `ready` keeps the file locked.
+pub fn install(ready: &Ready) -> Result<(), Error> {
     if shell::run_as_administrator(&ready.path, "--update") {
         Ok(())
     } else {
         Err(Error::Storage)
     }
+}
+
+/// The session that the new version will open
+pub fn reopen(session: Option<&str>) {
+    let mut s = State::load();
+    s.reopen = session.unwrap_or_default().into();
+    s.save();
 }
 
 /// Clears up after an update and returns the session that was open before.

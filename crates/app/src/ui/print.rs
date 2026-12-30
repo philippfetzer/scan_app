@@ -24,11 +24,17 @@ pub enum What {
     Card,
 }
 
-/// Picture of the first sheet with the number of pages. The number tells late answers apart.
+/// Picture of the first sheet with the number of pages, or why there is none. The number tells late answers apart.
 #[derive(Default)]
 pub struct Sheet {
     number: u64,
-    picture: Option<(EncodedImage, u32)>,
+    picture: Option<Result<(EncodedImage, u32), document::Error>>,
+}
+
+impl Sheet {
+    fn drawn(&self) -> Option<&(EncodedImage, u32)> {
+        self.picture.as_ref()?.as_ref().ok()
+    }
 }
 
 pub struct Form {
@@ -216,21 +222,18 @@ fn print(
 }
 
 /// Draws the first sheet small, the same way as for the printer.
-fn first_sheet(source: &Source, password: &str, colour: bool) -> Option<(EncodedImage, u32)> {
+fn first_sheet(source: &Source, password: &str, colour: bool) -> document::Result<(EncodedImage, u32)> {
     const DPI: u32 = 72;
     let (w, h) = paper().pixels();
     let small = |v: usize| v as u32 * DPI / printing::DPI;
     let sheet = (small(w), small(h));
     let (i, pages) = match source {
         Source::File(path) => {
-            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty())).ok()?;
-            (f.sheet(0, sheet).ok()?, f.pages().ok()?)
+            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty()))?;
+            (f.sheet(0, sheet)?, f.pages()?)
         }
-        Source::Session(set) => (
-            super::editor::sheet_preview(set, sheet, DPI).ok()?,
-            set.pages.len() as u32,
-        ),
-        Source::Images(_) | Source::Card(..) => return None,
+        Source::Session(set) => (super::editor::sheet_preview(set, sheet, DPI)?, set.pages.len() as u32),
+        Source::Images(_) | Source::Card(..) => return Err(document::Error::NotFound),
     };
     let i = image::DynamicImage::ImageRgb8(i);
     let i = if colour {
@@ -238,7 +241,7 @@ fn first_sheet(source: &Source, password: &str, colour: bool) -> Option<(Encoded
     } else {
         image::DynamicImage::ImageLuma8(i.to_luma8())
     };
-    Some((EncodedImage::new(imaging::encode_jpeg(&i, 85).ok()?), pages))
+    Ok((EncodedImage::new(imaging::encode_jpeg(&i, 85)?), pages))
 }
 
 impl Main {
@@ -254,9 +257,9 @@ impl Main {
         c.spawn_background(move |_| Msg::Sheet(number, first_sheet(&source, &password, colour)));
     }
 
-    pub(super) fn sheet_ready(&mut self, number: u64, picture: Option<(EncodedImage, u32)>) {
+    pub(super) fn sheet_ready(&mut self, number: u64, picture: Result<(EncodedImage, u32), document::Error>) {
         if self.print.sheet.number == number {
-            self.print.sheet.picture = picture;
+            self.print.sheet.picture = Some(picture);
         }
     }
 
@@ -281,7 +284,7 @@ impl Main {
         let Some(printer) = self.settings.printer.as_ref().and_then(Paired::printer) else {
             return self.fail(t("error-unreachable"));
         };
-        if self.job.is_some() || self.scanning.is_some() {
+        if self.job.is_some() || self.scanning.is_some() || self.installing() {
             return;
         }
         self.notice = None;
@@ -337,14 +340,18 @@ impl Main {
         };
         let source = match &f.source {
             Some(Source::File(p)) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            Some(Source::Session(s)) => format!(
-                "{}  {}",
-                self.editor
+            Some(Source::Session(s)) => {
+                let name = self
+                    .editor
                     .as_ref()
-                    .map(|e| e.session.data.name.as_str())
-                    .unwrap_or_default(),
-                tf("print-session", &[("n", &s.pages.len().to_string())])
-            ),
+                    .map(|e| e.session.data.name.trim())
+                    .filter(|n| !n.is_empty());
+                format!(
+                    "{} \u{b7} {}",
+                    name.unwrap_or(t("tray-scan")),
+                    tf("pages", &[("n", &s.pages.len().to_string())])
+                )
+            }
             _ => t("print-choose").into(),
         };
         let free = self.job.is_none() && self.scanning.is_none() && self.settings.printer.is_some();
@@ -508,7 +515,7 @@ impl Main {
     fn summary(&self) -> String {
         let f = &self.print;
         let pages = match f.what {
-            What::Document => f.sheet.picture.as_ref().map(|p| p.1),
+            What::Document => f.sheet.drawn().map(|p| p.1),
             _ => Some(1),
         };
         let colour = t(if f.colour { "mode-colour" } else { "mode-grey" });
@@ -543,7 +550,7 @@ impl Main {
                     .into()
             })
             .collect();
-        let known = f.sheet.picture.as_ref().filter(|_| f.what == What::Document);
+        let known = f.sheet.drawn().filter(|_| f.what == What::Document);
         let picture = match (known, f.what) {
             (Some((i, _)), _) => Image::new()
                 .source_data(i.clone())
@@ -556,7 +563,12 @@ impl Main {
         };
         let caption = match known {
             Some((_, pages)) => tf("export-progress", &[("n", "1"), ("total", &pages.to_string())]),
-            None if f.what == What::Document => t("print-choose").to_owned(),
+            None if f.what == What::Document => match &f.sheet.picture {
+                Some(Err(e)) => i18n::document_error(e),
+                None if f.source.is_some() => t("loading"),
+                _ => t("print-choose"),
+            }
+            .to_owned(),
             None => t("sheet-example").to_owned(),
         };
         sheets.push(

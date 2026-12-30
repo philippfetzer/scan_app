@@ -72,6 +72,7 @@ pub struct Form {
     pub inspected: Option<Result<Inspection, document::Error>>,
     pub suggestions: Vec<String>,
     pub running: Option<usize>,
+    pub cancel: CancelToken,
 }
 
 const QUALITIES: [Quality; 3] = [Quality::Small, Quality::Medium, Quality::Best];
@@ -162,6 +163,7 @@ impl Main {
             || e.session.data.needs_review
             || self.scanning.is_some()
             || self.unsaved.is_some()
+            || self.update == Search::Installing
             || (kind == Kind::Images && (f.protect || f.append.is_some() || f.archive))
         {
             return;
@@ -199,6 +201,8 @@ impl Main {
         };
         f.job = id;
         f.running = Some(0);
+        f.cancel = CancelToken::new();
+        let cancel = f.cancel.clone();
         let (name, archive, at_start, append, old) = (
             f.name.clone(),
             f.archive && !f.protect,
@@ -214,15 +218,20 @@ impl Main {
             .map(|i| i.data.clone());
         let progress = c.completion();
         c.spawn_background(move |_| {
+            // Only cancelled when the window closes, so nobody reads this error
             let step = |n| {
                 let _ = progress.clone().complete(Msg::Progress(id, n));
+                if cancel.is_cancelled() {
+                    return Err(document::Error::InUse);
+                }
+                Ok(())
             };
             let mut no_text = false;
             let result = (|| {
                 if kind == Kind::Images {
                     let mut last = folder.clone();
                     for (n, p) in set.pages.iter().enumerate() {
-                        step(n + 1);
+                        step(n + 1)?;
                         let picture = out::picture(&set.original(p)?, &p.steps, false)?;
                         let stem = if set.pages.len() == 1 {
                             name.clone()
@@ -235,7 +244,7 @@ impl Main {
                 }
                 let mut pages = Vec::new();
                 for (n, p) in set.pages.iter().enumerate() {
-                    step(n + 1);
+                    step(n + 1)?;
                     pages.push(out::pdf_page(
                         &set.original(p)?,
                         &p.steps,

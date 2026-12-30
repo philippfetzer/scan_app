@@ -38,10 +38,46 @@ pub fn decimal(v: f64) -> String {
     format!("{v:.1}").replace('.', &text(&b, n))
 }
 
+/// For example 72 %, 72% or %72, depending on the region
+pub fn percent(v: u32) -> String {
+    let setting = |which| {
+        let mut b = [0u16; 8];
+        // SAFETY: the buffer is as long as stated, null selects the user's region.
+        let n = unsafe { GetLocaleInfoEx(std::ptr::null(), which, b.as_mut_ptr(), 8) };
+        text(&b, n)
+    };
+    arrange(v, &setting(LOCALE_SPERCENT), &setting(LOCALE_IPOSITIVEPERCENT))
+}
+
+fn arrange(v: u32, sign: &str, order: &str) -> String {
+    let sign = if sign.is_empty() { "%" } else { sign };
+    // The number and its sign must not end up on two lines
+    match order {
+        "1" => format!("{v}{sign}"),
+        "2" => format!("{sign}{v}"),
+        "3" => format!("{sign}\u{a0}{v}"),
+        _ => format!("{v}\u{a0}{sign}"),
+    }
+}
+
 /// Letter instead of A4 according to the region set in Windows
 pub fn letter_paper() -> bool {
     let mut b = [0u16; 8];
     // SAFETY: the buffer is as long as stated, null selects the user's region.
     let n = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_IPAPERSIZE, b.as_mut_ptr(), 8) };
     matches!(text(&b, n).as_str(), "1" | "5")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn percent_follows_the_region() {
+        // German, English, Turkish, Basque
+        assert_eq!(arrange(72, "%", "0"), "72\u{a0}%");
+        assert_eq!(arrange(72, "%", "1"), "72%");
+        assert_eq!(arrange(72, "%", "2"), "%72");
+        assert_eq!(arrange(72, "", "3"), "%\u{a0}72");
+        assert!(percent(5).contains('5'));
+    }
 }

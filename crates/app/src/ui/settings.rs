@@ -118,11 +118,8 @@ impl Main {
                     .automation_name(t("pc-name"))
                     .width(180.0)
                     .placeholder_text(printer::push_scan::clean_name(&s.name()))
-                    .text(s.pc_name.as_deref().unwrap_or_default())
-                    .on_text_changed(k.callback(|n: std::rc::Rc<str>| {
-                        let n = Some(n.to_string()).filter(|n| !n.is_empty());
-                        Msg::Set(Box::new(move |s: &mut Settings| s.pc_name = n))
-                    })),
+                    .text(self.pc_name.as_ref().or(s.pc_name.as_ref()).map_or("", String::as_str))
+                    .on_text_changed(k.callback(|n: std::rc::Rc<str>| Msg::Name(n.to_string()))),
             ),
             line(
                 "\u{e83d}",
@@ -132,6 +129,15 @@ impl Main {
                     .is_enabled(self.rules.1.is_some() && (s.panel_button || self.rules.1 != Some(Some(false))))
                     .content(t(if s.panel_button { "allow" } else { "delete" }))
                     .on_click(k.callback(|()| Msg::Firewall)),
+            ),
+            line(
+                "\u{e968}",
+                t("network"),
+                t("network-text"),
+                Button::new()
+                    .content(t("open-folder"))
+                    .automation_name(t("network"))
+                    .on_click(k.callback(|()| Msg::Network)),
             ),
         ];
         let part = |name: &str, lines: Vec<View>| -> View {
@@ -196,11 +202,15 @@ impl Main {
         let button = |label: &str, m: fn() -> Msg| {
             Button::new()
                 .content(label)
-                .is_enabled(!matches!(self.update, Search::Checking | Search::Loading))
+                .is_enabled(!matches!(
+                    self.update,
+                    Search::Checking | Search::Loading | Search::Installing
+                ))
                 .on_click(k.callback(move |()| m()))
         };
         let Some(new) = &self.offer else {
             let text = match self.update {
+                Search::Installing => t("update-installing"),
                 Search::Checking => t("checking"),
                 Search::Latest => t("update-latest"),
                 _ => t("update-text"),
@@ -212,10 +222,10 @@ impl Main {
                 button(t("update-check"), || Msg::CheckUpdate),
             );
         };
-        let text = if self.update == Search::Loading {
-            t("update-loading").to_owned()
-        } else {
-            tf("update-available", &[("version", new)])
+        let text = match self.update {
+            Search::Loading => t("update-loading").to_owned(),
+            Search::Installing => t("update-installing").to_owned(),
+            _ => tf("update-available", &[("version", new)]),
         };
         line(
             "\u{e777}",

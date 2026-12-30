@@ -1,11 +1,13 @@
 //! The main window: one component with the state, one file per page.
 mod art;
+mod closing;
 mod device;
 mod editor;
 mod export;
 mod home;
 pub mod panel;
 mod parts;
+mod place;
 mod print;
 mod sessions;
 mod settings;
@@ -74,6 +76,9 @@ enum Dialog {
     TurnCard,
     Unpair,
     EnablePanel,
+    /// A frame or black box was placed but not confirmed, [`Main::after`] waits for the answer
+    Frame,
+    Close,
 }
 
 #[derive(Clone)]
@@ -91,6 +96,8 @@ enum Search {
     Checking,
     Latest,
     Loading,
+    /// The installer is running and will close the app. Nothing new may start.
+    Installing,
 }
 
 struct Notice {
@@ -102,6 +109,12 @@ struct Notice {
 pub enum Msg {
     Tab(Tab),
     Request(String),
+    /// Raw handle of the window
+    Window(isize),
+    /// Somebody wants to close the window, `true` is the user
+    Close(bool),
+    /// Read the settings again
+    Reload,
     Size(WindowSize),
     Refresh,
     Condition(Result<Condition, printer::Error>),
@@ -141,7 +154,7 @@ pub enum Msg {
     // Printing
     PrintForm(Change<print::Form>),
     PrintSession,
-    Sheet(u64, Option<(EncodedImage, u32)>),
+    Sheet(u64, Result<(EncodedImage, u32), document::Error>),
     Cover(sessions::Cover),
     Print,
     PrintProgress(JobState),
@@ -156,11 +169,15 @@ pub enum Msg {
     Firewall,
     Rules(u64, Option<bool>),
     ShowLog,
+    Network,
+    Name(String),
+    SaveName,
     // Updates
     CheckUpdate,
     UpdateChecked(Result<Option<String>, update::Error>),
     Update,
-    UpdateStarted(Result<(), update::Error>),
+    UpdateReady(Result<update::Ready, update::Error>),
+    UpdateEnded(Result<(), update::Error>),
     SkipUpdate,
 }
 
@@ -168,6 +185,8 @@ struct Main {
     settings: Settings,
     store: Option<Store>,
     tab: Tab,
+    /// Screen on which the window opens
+    room: place::Room,
     size: WindowSize,
     condition: Option<Condition>,
     /// Text why the printer cannot be reached
@@ -175,6 +194,16 @@ struct Main {
     checking: bool,
     notice: Option<Notice>,
     dialog: Option<Dialog>,
+    /// Goes on after the question about an unconfirmed frame
+    after: Option<Msg>,
+    leaving: Option<closing::Leaving>,
+    /// Another program wanted to close the window and the user was asked
+    asked: bool,
+    /// The settings could not be read, so nobody knows whether there is a printer
+    unreadable: bool,
+    /// Name at the printer while it is being typed
+    pc_name: Option<String>,
+    name_timer: Option<ComponentTimer>,
     searching: bool,
     found: Option<Vec<Suggestion>>,
     address: String,
@@ -193,6 +222,8 @@ struct Main {
     update: Search,
     /// Version that can be installed
     offer: Option<String>,
+    /// Session that the new version will open
+    reopen: Option<String>,
 }
 
 pub fn ink_name(name: &str) -> &'static str {
@@ -220,6 +251,7 @@ fn update_error(e: update::Error) -> &'static str {
 pub fn run(args: &[String]) -> i32 {
     let request = args.join(" ");
     if !shell::claim("Window") {
+        shell::allow_front();
         shell::send_request(&request);
         return 0;
     }
@@ -238,17 +270,52 @@ pub fn run(args: &[String]) -> i32 {
 type Ctx<'a> = ComponentContext<'a, Main>;
 
 impl Main {
+    /// Holds back whatever would drop a frame or black box that was placed but not confirmed, and asks first.
+    fn guard(&mut self, message: Msg) -> Option<Msg> {
+        let Some(e) = self.editor.as_ref().filter(|e| e.unconfirmed()) else {
+            return Some(message);
+        };
+        let leaves = match &message {
+            Msg::Tab(tab) => *tab != self.tab,
+            Msg::Request(r) => !r.is_empty(),
+            Msg::New | Msg::CloseSession | Msg::OpenExport | Msg::Update | Msg::UpdateReady(Ok(_)) => true,
+            Msg::NoticeAction => {
+                matches!(&self.notice, Some(n) if matches!(n.action, Some(Action::Undo | Action::Update)))
+            }
+            Msg::Edit(edit) => e.leaves_frame(edit),
+            _ => false,
+        };
+        if !leaves {
+            return Some(message);
+        }
+        self.ask_frame(message);
+        None
+    }
+
+    fn ask_frame(&mut self, after: Msg) {
+        self.after = Some(after);
+        self.dialog = Some(Dialog::Frame);
+    }
+
     fn handle(&mut self, message: Msg, c: &Ctx) {
+        if matches!(message, Msg::Request(_)) {
+            let _ = c.activate_window();
+            closing::to_front();
+        }
+        let Some(message) = self.guard(message) else { return };
         match message {
+            Msg::Window(window) => closing::watch(window as *mut _, c.sender()),
+            Msg::Close(person) => self.close(person, c),
+            Msg::Reload => {
+                self.load_settings();
+                self.go(self.tab, c);
+            }
             Msg::Tab(tab) => {
                 if self.tab != tab {
                     self.go(tab, c);
                 }
             }
-            Msg::Request(r) => {
-                let _ = c.activate_window();
-                self.request(&r, c);
-            }
+            Msg::Request(r) => self.request(&r, c),
             Msg::Size(s) => self.size = s,
             Msg::Refresh => self.refresh(c),
             Msg::Condition(r) => {
@@ -258,7 +325,10 @@ impl Main {
                         self.condition = Some(s);
                         self.trouble = None;
                         // The address may have changed
-                        self.settings.printer = Settings::load().printer;
+                        if let Ok(s) = Settings::try_load() {
+                            self.settings.printer = s.printer;
+                        }
+                        self.tell_repaired();
                     }
                     Err(e) => self.trouble = Some(i18n::printer_error(&e)),
                 }
@@ -267,7 +337,7 @@ impl Main {
             Msg::NoticeAction => match self.notice.take().and_then(|n| n.action) {
                 Some(Action::Undo) => self.edit(editor::Edit::Undo, c),
                 Some(Action::ShowFile(p)) => shell::show_in_folder(&p),
-                Some(Action::KeepScan) => self.keep_scan(c),
+                Some(Action::KeepScan) => self.keep_scan_again(c),
                 Some(Action::Update) => self.install_update(c),
                 None => {}
             },
@@ -360,10 +430,15 @@ impl Main {
                 }
             }
             Msg::Tick(id) => {
-                if self.tab == Tab::Scan
-                    && self.export.is_none()
-                    && self.editor.as_mut().is_some_and(|e| e.tick_id == id && e.tick(c))
-                {
+                let here = self.tab == Tab::Scan && self.export.is_none();
+                let Some(e) = self.editor.as_mut().filter(|e| here && e.tick_id == id) else {
+                    return;
+                };
+                if e.last_is_blank() {
+                    // Nobody has placed a new page, or all of them are done
+                    e.stop_timer();
+                    self.say(InfoBarSeverity::Informational, t("hands-free-blank"), None);
+                } else if e.tick(c) {
                     self.scan(Purpose::NewPage, c);
                 }
             }
@@ -421,6 +496,8 @@ impl Main {
                     .as_ref()
                     .filter(|e| !e.session.data.needs_review)
                     .map(|e| print::Source::Session(e.pages()));
+                self.print.what = print::What::Document;
+                self.print.sheet = print::Sheet::default();
                 self.export = None;
                 self.go(Tab::Print, c);
             }
@@ -487,8 +564,14 @@ impl Main {
                     self.rules.1 = Some(result);
                 }
             }
+            Msg::Network => shell::open(std::path::Path::new("ms-settings:network")),
             Msg::ShowLog => shell::open(&config::data_folder()),
-            Msg::CheckUpdate if self.update != Search::Loading => {
+            Msg::Name(name) => {
+                self.pc_name = Some(name);
+                self.name_timer = Some(c.set_timeout(Duration::from_secs(2), Msg::SaveName));
+            }
+            Msg::SaveName => self.save_name(),
+            Msg::CheckUpdate if !matches!(self.update, Search::Loading | Search::Installing) => {
                 self.update = Search::Checking;
                 c.spawn_background(|_| Msg::UpdateChecked(updates::check()));
             }
@@ -505,11 +588,18 @@ impl Main {
                 }
             }
             Msg::Update => self.install_update(c),
-            // The installer closes this window
-            Msg::UpdateStarted(Ok(())) => {}
-            Msg::UpdateStarted(Err(e)) => {
+            Msg::UpdateReady(Ok(ready)) => self.start_installer(ready, c),
+            Msg::UpdateReady(Err(e)) => {
                 self.update = Search::Idle;
                 self.fail(update_error(e));
+            }
+            // Normally the installer closes this window before it ends
+            Msg::UpdateEnded(r) => {
+                self.update = Search::Idle;
+                updates::reopen(None);
+                if let Err(e) = r {
+                    self.fail(update_error(e));
+                }
             }
             Msg::SkipUpdate => {
                 updates::skip();
@@ -520,23 +610,51 @@ impl Main {
 
     /// Never while something is running that would get lost.
     fn install_update(&mut self, c: &Ctx) {
-        if self.update == Search::Loading {
+        if matches!(self.update, Search::Loading | Search::Installing) {
             return;
         }
-        let exporting = self.export.as_ref().is_some_and(|f| f.running.is_some());
-        if self.scanning.is_some() || self.job.is_some() || self.unsaved.is_some() || exporting {
+        if self.at_stake() == Some(closing::Stake::Running) || self.unsaved.is_some() {
             return self.fail(t("update-busy"));
-        }
-        if let Some(Err(e)) = self.editor.as_mut().map(Editor::flush) {
-            return self.fail(i18n::document_error(&e));
         }
         self.update = Search::Loading;
         self.notice = None;
-        let session = self.editor.as_ref().map(|e| e.session.id());
-        c.spawn_background(move |_| Msg::UpdateStarted(updates::install(session)));
+        c.spawn_background(|_| Msg::UpdateReady(updates::download()));
+    }
+
+    /// The download took a while and the user went on working, so everything is checked again.
+    fn start_installer(&mut self, ready: update::Ready, c: &Ctx) {
+        self.update = Search::Idle;
+        if self.at_stake() == Some(closing::Stake::Running) || self.unsaved.is_some() {
+            return self.fail(t("update-busy"));
+        }
+        if !self.flush() {
+            return;
+        }
+        self.update = Search::Installing;
+        self.reopen = self.editor.as_ref().map(|e| e.session.id());
+        updates::reopen(self.reopen.as_deref());
+        if let Some(e) = &mut self.editor {
+            e.stop_timer();
+        }
+        c.spawn_background(move |_| Msg::UpdateEnded(updates::install(&ready)));
+    }
+
+    /// The installer is about to close the app. Tells the user that nothing new can start.
+    fn installing(&mut self) -> bool {
+        let on = self.update == Search::Installing;
+        if on {
+            self.fail(t("update-installing"));
+        }
+        on
     }
 
     fn say(&mut self, severity: InfoBarSeverity, text: impl Into<String>, action: Option<Action>) {
+        // Whoever waits for the end must see what went wrong
+        if self.leaving == Some(closing::Leaving::Wait)
+            && matches!(severity, InfoBarSeverity::Warning | InfoBarSeverity::Error)
+        {
+            self.leaving = None;
+        }
         self.notice = Some(Notice {
             severity,
             text: text.into(),
@@ -562,12 +680,47 @@ impl Main {
 
     fn save_settings(&mut self) {
         if let Err(e) = self.settings.save() {
+            config::log(&format!("saving settings: {e}"));
             self.settings = Settings::load();
             i18n::select(self.settings.language.as_deref());
-            self.fail(i18n::document_error(&e));
+            self.fail(match e {
+                document::Error::DiskFull => i18n::document_error(&e),
+                _ => t("settings-failed"),
+            });
             return;
         }
         shell::settings_changed();
+        self.tell_repaired();
+    }
+
+    fn load_settings(&mut self) {
+        let r = Settings::try_load();
+        self.unreadable = r.is_err();
+        self.settings = r.unwrap_or_else(|_| Settings::load());
+        i18n::select(self.settings.language.as_deref());
+        if self.unreadable {
+            self.fail(t("settings-unreadable"));
+        } else {
+            self.notice = None;
+            self.tell_repaired();
+        }
+    }
+
+    fn tell_repaired(&mut self) {
+        if config::was_repaired() {
+            self.say(InfoBarSeverity::Warning, t("settings-repaired"), None);
+        }
+    }
+
+    /// The name at the printer is saved after a pause, not with every key.
+    fn save_name(&mut self) {
+        self.name_timer = None;
+        let Some(name) = self.pc_name.take() else { return };
+        let name = Some(name).filter(|n| !n.trim().is_empty());
+        if self.settings.pc_name != name {
+            self.settings.pc_name = name;
+            self.save_settings();
+        }
     }
 
     fn request(&mut self, what: &str, c: &Ctx) {
@@ -596,7 +749,11 @@ impl Main {
                 self.go(Tab::Scan, c);
                 self.open(rest, c);
             }
-            _ => {}
+            // Only brought to the front. That may have been in the background for days.
+            _ => {
+                self.reload_sessions();
+                self.refresh(c);
+            }
         }
     }
 
@@ -612,6 +769,7 @@ impl Main {
         {
             e.stop_timer();
         }
+        self.save_name();
         self.tab = tab;
         if tab == Tab::Settings {
             self.inspect_rules(c);
@@ -666,16 +824,20 @@ impl Main {
         self.invalidate_print();
         self.editor = None;
         self.export = None;
+        // The removed page can only be brought back while its session is open
+        if matches!(&self.notice, Some(n) if matches!(n.action, Some(Action::Undo))) {
+            self.notice = None;
+        }
         self.reload_sessions();
         true
     }
 
     fn scan(&mut self, purpose: Purpose, c: &Ctx) {
-        if self.scanning.is_some() || self.job.is_some() {
+        if self.scanning.is_some() || self.job.is_some() || self.installing() {
             return;
         }
         if self.unsaved.is_some() {
-            return self.keep_scan(c);
+            return self.keep_scan_again(c);
         }
         if self.settings.printer.is_none() {
             self.tab = Tab::Home;
@@ -683,6 +845,7 @@ impl Main {
         }
         if let Some(e) = &mut self.editor {
             e.stop_timer();
+            e.scan_started();
         }
         self.notice = None;
         let cancel = CancelToken::new();
@@ -726,8 +889,14 @@ impl Main {
 
     fn scanned(&mut self, target: editor::Target, r: Result<Scan, printer::Error>, c: &Ctx) {
         let purpose = target.purpose;
-        self.scanning = None;
+        // Cancelling can come too late to stop the scan itself
+        let stopped = self.scanning.take().is_some_and(|s| s.0.is_cancelled());
+        let page = matches!(purpose, Purpose::NewPage | Purpose::Replace);
         let scan = match r {
+            Ok(_) if stopped && !page => {
+                self.print.card = None;
+                return;
+            }
             Ok(s) => s,
             Err(printer::Error::Cancelled) => {
                 self.print.card = None;
@@ -754,7 +923,18 @@ impl Main {
             Purpose::NewPage | Purpose::Replace => {
                 self.unsaved = Some((target, scan));
                 self.keep_scan(c);
+                if stopped && let Some(e) = &mut self.editor {
+                    e.stop_timer();
+                }
             }
+        }
+    }
+
+    /// Another try because the user asked for it. Does not go on scanning by itself.
+    fn keep_scan_again(&mut self, c: &Ctx) {
+        self.keep_scan(c);
+        if let Some(e) = &mut self.editor {
+            e.stop_timer();
         }
     }
 
@@ -799,7 +979,30 @@ impl Main {
                 }
                 self.reload_sessions();
             }
-            Some(Dialog::NozzleCheck) if yes && self.job.is_none() && self.scanning.is_none() => {
+            Some(Dialog::Close) => self.close_answered(r, c),
+            Some(Dialog::Frame) => {
+                let after = self.after.take();
+                let done = match (r, &mut self.editor) {
+                    (ContentDialogResult::Primary, Some(e)) => e.confirm(c),
+                    (ContentDialogResult::Secondary, Some(e)) => {
+                        e.discard_frame(c);
+                        Ok(())
+                    }
+                    _ => {
+                        if matches!(after, Some(Msg::UpdateReady(_))) {
+                            self.update = Search::Idle;
+                        }
+                        return;
+                    }
+                };
+                self.invalidate_print();
+                match (done, after) {
+                    (Err(e), _) => self.fail(i18n::document_error(&e)),
+                    (_, Some(m)) => self.handle(m, c),
+                    _ => {}
+                }
+            }
+            Some(Dialog::NozzleCheck) if yes && self.job.is_none() && self.scanning.is_none() && !self.installing() => {
                 self.nozzle = None;
                 let cancel = CancelToken::new();
                 self.job = Some(PrintJob::new(cancel.clone()));
@@ -845,10 +1048,10 @@ impl Component for Main {
     type Message = Msg;
 
     fn create(request: &String, c: &Ctx) -> Self {
-        let settings = Settings::load();
         let mut m = Self {
             store: config::sessions().ok(),
             tab: Tab::Home,
+            room: place::Room::at_pointer(),
             size: WindowSize {
                 width: 1180.0,
                 height: 780.0,
@@ -858,6 +1061,12 @@ impl Component for Main {
             checking: false,
             notice: None,
             dialog: None,
+            after: None,
+            leaving: None,
+            asked: false,
+            unreadable: false,
+            pc_name: None,
+            name_timer: None,
             searching: false,
             found: None,
             address: String::new(),
@@ -873,9 +1082,12 @@ impl Component for Main {
             rules: (0, None),
             update: Search::Idle,
             offer: updates::State::load().offer().map(str::to_owned),
+            reopen: None,
             text_languages: document::recognition::languages(),
-            settings,
+            settings: Settings::default(),
         };
+        let _ = c.run_window(|w| Msg::Window(w.as_raw() as isize));
+        m.load_settings();
         let requests = c.completion();
         std::thread::spawn(move || {
             let s = Signal::new("Open");
@@ -893,7 +1105,7 @@ impl Component for Main {
             Some(session) if request.is_empty() => m.request(&format!("session {session}"), c),
             _ => m.request(request, c),
         }
-        if let Some(v) = m.offer.clone() {
+        if let Some(v) = m.offer.clone().filter(|_| m.notice.is_none()) {
             m.say(
                 InfoBarSeverity::Informational,
                 tf("update-available", &[("version", &v)]),
@@ -906,19 +1118,16 @@ impl Component for Main {
 
     fn update(&mut self, m: Msg, c: &Ctx) {
         self.handle(m, c);
+        self.after_change(c);
         self.load_covers(c);
     }
 
     fn view(&self, _: &String, k: &mut ViewContext<Self>) -> View {
         k.window_visuals(
             WindowVisuals::new()
-                .client_size(1180.0, 780.0)
+                .initial_placement(self.room.centred(1196.0, 788.0))
                 .backdrop(SystemBackdrop::Mica)
-                .constraints(WindowConstraints {
-                    min_width: Some(860.0),
-                    min_height: Some(580.0),
-                    ..WindowConstraints::default()
-                }),
+                .constraints(self.room.at_least(860.0, 580.0)),
         );
         k.on_window_size(k.callback(Msg::Size));
         let content = match self.tab {
@@ -1046,6 +1255,8 @@ impl Main {
     }
 
     fn dialog_view(&self, k: &ViewContext<Self>) -> ContentDialog {
+        let mut other = "";
+        let mut no = t("cancel");
         let (title, body, yes) = match &self.dialog {
             Some(Dialog::DeleteSession(_, name)) => {
                 (t("delete-title"), tf("delete-text", &[("name", name)]), t("delete"))
@@ -1063,6 +1274,25 @@ impl Main {
                 t("allow"),
             ),
             Some(Dialog::Unpair) => (t("unpair"), t("unpair-text").to_owned(), t("unpair")),
+            Some(Dialog::Frame) => {
+                other = t("discard");
+                let cut = self.editor.as_ref().is_some_and(Editor::is_cutting);
+                (
+                    t(if cut { "crop" } else { "redact" }),
+                    t(if cut { "crop-open" } else { "redact-open" }).to_owned(),
+                    t(if cut { "apply" } else { "redact-here" }),
+                )
+            }
+            Some(Dialog::Close) => {
+                no = t("close-stay");
+                let running = self.at_stake() == Some(closing::Stake::Running);
+                other = t(if running { "close-cancel" } else { "close-discard" });
+                (
+                    t("close-title"),
+                    t(if running { "close-running" } else { "close-unsaved" }).to_owned(),
+                    t(if running { "close-wait" } else { "try-again" }),
+                )
+            }
             None => ("", String::new(), "OK"),
         };
         ContentDialog::new()
@@ -1070,8 +1300,13 @@ impl Main {
             .title(title)
             .content(text(body))
             .primary_button_text(yes)
-            .close_button_text(t("cancel"))
-            .default_button(ContentDialogButton::Close)
+            .secondary_button_text(other)
+            .close_button_text(no)
+            .default_button(if self.dialog == Some(Dialog::Frame) {
+                ContentDialogButton::Primary
+            } else {
+                ContentDialogButton::Close
+            })
             .on_closed(k.callback(Msg::Dialog))
     }
 
@@ -1085,6 +1320,7 @@ impl Main {
             Pick::Printable => {
                 self.print.source = Some(print::Source::File(path));
                 self.print.password.clear();
+                self.print.sheet = print::Sheet::default();
                 self.preview_sheet(c);
             }
         }
