@@ -126,6 +126,8 @@ fn main() {
                 match e.recv_timeout(Duration::from_secs(4)) {
                     Ok(PushEvent::Pressed(target, permit)) => {
                         number += 1;
+                        // Not known yet: does the scanner itself show that somebody pressed the button?
+                        println!("[{time} s] Scanner: {:?}", escl::status(&printer, &no_cancel));
                         let s = Instant::now();
                         let r = scan(&printer, a4(Resolution::Dpi300, true), true, &no_cancel);
                         line(&format!("[{time} s] Press {number} {target:?}"), s, &r);

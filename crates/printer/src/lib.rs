@@ -35,6 +35,21 @@ use std::{fmt, net::Ipv4Addr};
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint(pub [u8; 32]);
 
+impl Fingerprint {
+    /// The beginning, short enough for people to compare: `3F2A 91BC 04DE 77A1`
+    pub fn short(&self) -> String {
+        let pairs: Vec<String> = self
+            .0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(4)
+            .map(|[a, b]| format!("{a:02X}{b:02X}"))
+            .collect();
+        pairs.join(" ")
+    }
+}
+
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))

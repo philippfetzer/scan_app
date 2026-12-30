@@ -10,6 +10,9 @@ const MAX_REPLY: usize = 256 * 1024;
 /// The printer sends about 400 values when asked for everything. The limit keeps a few bytes from taking up lots of memory.
 const MAX_VALUES: usize = 4000;
 const MAX_NAME: usize = 255;
+/// Names and reasons of a real printer are much shorter and fewer
+const MAX_TEXT: usize = 128;
+const MAX_TEXTS: usize = 32;
 
 pub(crate) mod tag {
     pub const INTEGER: u8 = 0x21;
@@ -51,9 +54,14 @@ impl Reply {
     pub fn integer(&self, name: &str) -> Option<i32> {
         self.integers(name).first().copied()
     }
+    /// They end up in logs and notices, so they are short and stay on one line.
     pub fn texts(&self, name: &str) -> Vec<String> {
         self.all(name)
-            .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+            .take(MAX_TEXTS)
+            .map(|a| {
+                let text = String::from_utf8_lossy(&a.value);
+                text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
+            })
             .collect()
     }
     fn boolean(&self, name: &str) -> Option<bool> {

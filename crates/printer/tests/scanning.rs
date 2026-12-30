@@ -445,6 +445,39 @@ fn new_address_needs_the_right_certificate() {
 }
 
 #[test]
+fn silent_addresses_do_not_hide_the_printer() {
+    let n = Simulator::with(
+        [127, 0, 1, 200].into(),
+        [Certificate::Own, Certificate::Own, Certificate::Own],
+    );
+    // They accept connections but never say anything
+    let silent: Vec<_> = (1..=12)
+        .map(|i| std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 1, i), n.printer.ports.https)).unwrap())
+        .collect();
+    let addresses = || (1..=12).map(|i| [127, 0, 1, i].into()).chain([n.printer.ip]);
+    let start = Instant::now();
+    assert_eq!(
+        pairing::from_suggestions(&n.printer, addresses(), &no_cancel()).unwrap(),
+        n.printer
+    );
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    // Cancelling ends all attempts
+    let cancel = CancelToken::new();
+    let late = cancel.clone();
+    let start = Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            late.cancel();
+        });
+        let r = pairing::from_suggestions(&n.printer, addresses().take(12), &cancel);
+        assert_eq!(r.unwrap_err(), Error::Cancelled);
+    });
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(silent);
+}
+
+#[test]
 fn nozzle_check_exactly_once() {
     let n = Simulator::new();
     assert_eq!(nozzle_check::print(&n.printer, &no_cancel()).unwrap(), Some(7));
