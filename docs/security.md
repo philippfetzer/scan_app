@@ -27,7 +27,7 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 ## Documents
 
 - Editable sessions keep the unmodified JPEGs, including removed pages. Protect the session directory and any synchronised target folder accordingly. Deleting a session does not erase exported files.
-- A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact.
+- A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact. PDFs with restrictions or a second password are not merged, because the copy would lose them.
 - Recovery or migration of legacy masks requires explicit review before printing or exporting.
 
 - Redacting overwrites the pixels. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear.
