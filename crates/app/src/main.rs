@@ -37,5 +37,5 @@ fn main() {
         Some("--panel") => ui::panel::run(),
         _ => ui::run(&args),
     };
-    std::process::exit(code);
+    shell::leave(code)
 }

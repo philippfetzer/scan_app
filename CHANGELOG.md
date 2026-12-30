@@ -46,6 +46,7 @@ The app
 - Starting Me.Scan again brings the open window to the front.
 - Screen readers read out page numbers and the handles of a frame.
 - The settings explain why the printer cannot find this PC in a public network.
+- Me.Scan no longer crashes while closing after it has drawn a PDF. This was not limited to the x64 version on ARM64.
 
 Installation and updates
 

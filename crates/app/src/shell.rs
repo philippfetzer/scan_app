@@ -23,6 +23,14 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
 };
 
+/// Ends the program at once. A normal end lets Windows unload its libraries first, and its part for drawing PDF pages often
+/// crashes then. Everything we have is on the disk already.
+pub fn leave(code: i32) -> ! {
+    // SAFETY: ends this process only.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::exit(code)
+}
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const PUSH_PORT: u16 = printer::push_scan::PORT;
 

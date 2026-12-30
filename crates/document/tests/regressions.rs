@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod common;
 use document::{
     export, files,
     imaging::{self, Steps},
@@ -156,6 +157,7 @@ fn redaction_through_windows_pdf() {
         )
         .unwrap();
         fs::write(&file, data).unwrap();
+        common::leave_at_once();
         let page = Source::open(&file, None).unwrap().sheet(0, (800, 800)).unwrap();
         page.pixels().filter(|p| p[0] > 160 && p[1] < 70 && p[2] < 70).count()
     };

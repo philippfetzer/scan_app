@@ -1,5 +1,6 @@
 //! PDFs as a whole: create, protect, append, read back.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod common;
 use document::{
     Error,
     export::{self, Quality},
@@ -53,6 +54,7 @@ fn words() -> Vec<Word> {
 fn draw(data: &[u8], name: &str, password: Option<&str>) -> RgbImage {
     let p = std::env::temp_dir().join(format!("mescan-{name}-{}.pdf", std::process::id()));
     std::fs::write(&p, data).unwrap();
+    common::leave_at_once();
     let r = Source::open(&p, password).unwrap().sheet(0, (620, 877));
     std::fs::remove_file(p).unwrap();
     r.unwrap()
@@ -303,6 +305,7 @@ fn tiff(big_endian: bool, pages: &[(u8, bool)]) -> Vec<u8> {
 
 #[test]
 fn every_page_of_a_tiff_is_printed() {
+    common::leave_at_once();
     let file = std::env::temp_dir().join(format!("mescan-pages-{}.tif", std::process::id()));
     let open = |data: &[u8]| {
         std::fs::write(&file, data).unwrap();
