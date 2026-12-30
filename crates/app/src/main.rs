@@ -22,6 +22,9 @@ fn main() {
         Some("--check-pdf") => std::process::exit(document::guard::serve()),
         _ => {}
     }
+    // The start menu begins in the program folder, and every program we start would keep it in use. Then an update could not
+    // replace it.
+    let _ = std::env::set_current_dir(shell::system_folder());
     // Without a path no PDF is read at all
     document::guard::use_program(std::env::current_exe().unwrap_or_default(), &["--check-pdf"]);
     // Only the place in the code, the message could contain document names

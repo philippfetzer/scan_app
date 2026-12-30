@@ -296,3 +296,18 @@ fn damaged_content_is_refused() {
         "the program is missing"
     );
 }
+
+/// The app starts in its own folder and hands that on to the installer. Windows does not rename a folder in use.
+#[test]
+fn an_update_works_from_inside_the_program_folder() {
+    let f = Folder::new("inside");
+    let target = f.target();
+    first_release(&target);
+    let before = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&target).unwrap();
+    let new = [("mescan.exe".to_owned(), b"new".to_vec())];
+    let r = install::install(&target, &new, Duration::ZERO);
+    let _ = std::env::set_current_dir(before);
+    r.unwrap();
+    assert_eq!(fs::read(target.join("mescan.exe")).unwrap(), b"new");
+}

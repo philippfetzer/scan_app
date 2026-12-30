@@ -325,7 +325,7 @@ pub fn configure_firewall(enable: bool) -> i32 {
 }
 
 /// Asked from Windows. Environment variables can be changed without administrator rights.
-fn system_folder() -> PathBuf {
+pub fn system_folder() -> PathBuf {
     let mut b = [0u16; 260];
     // SAFETY: the length belongs to the buffer.
     let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
