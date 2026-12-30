@@ -247,6 +247,30 @@ pub fn encode_jpeg(i: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Writes the resolution into the header of a JPEG, so that other programs show it in its real size. The picture itself
+/// stays untouched. Files without a readable header are returned as they are.
+pub fn with_resolution(mut jpeg: Vec<u8>, dpi: u32) -> Vec<u8> {
+    let [a, b] = (dpi.min(u32::from(u16::MAX)) as u16).to_be_bytes();
+    // Unit (1 is dots per inch), then both directions
+    let density = [1, a, b, a, b];
+    match jpeg.get(..11) {
+        Some([0xff, 0xd8, 0xff, 0xe0, _, _, b'J', b'F', b'I', b'F', 0]) => {
+            if let Some(old) = jpeg.get_mut(13..18) {
+                old.copy_from_slice(&density);
+            }
+        }
+        // Adobe's own header describes the colours differently, a second one could change them
+        Some([0xff, 0xd8, 0xff, next, ..]) if *next != 0xee => {
+            let mut header = vec![0xff, 0xe0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 2];
+            header.extend(density);
+            header.extend([0, 0]);
+            jpeg.splice(2..2, header);
+        }
+        _ => {}
+    }
+    jpeg
+}
+
 /// The page with all steps. `crop` is left out while the user is still moving the frame.
 pub fn render(mut i: RgbImage, s: &Steps, crop: bool) -> RgbImage {
     i = match s.turns % 4 {
@@ -557,6 +581,11 @@ pub struct Findings {
 }
 
 pub fn examine(i: &RgbImage) -> Findings {
+    look(i).0
+}
+
+/// Like [`examine`]. The second value is the angle the content suggests, even if that alone is not enough to turn a page.
+pub(crate) fn look(i: &RgbImage) -> (Findings, f32) {
     let small = reduced(i, 1000);
     let mut white = small;
     Background::of(&white).whiten(&mut white);
@@ -576,19 +605,19 @@ pub fn examine(i: &RgbImage) -> Findings {
         .enumerate_pixels()
         .filter(|(x, y, p)| p.0[0] < 235 && *x > mx && *y > my && *x < w - mx && *y < h - my)
         .count();
-    Findings {
-        angle: if dark.len() < 300 || dark.len() > total / 3 {
-            0.0
-        } else {
-            skew(&dark, h)
-        },
-        blank: faint < total / 5000,
-    }
+    let (angle, hint) = if dark.len() < 300 || dark.len() > total / 3 {
+        (0.0, 0.0)
+    } else {
+        skew(&dark, h)
+    };
+    let blank = faint < total / 5000;
+    (Findings { angle, blank }, hint)
 }
 
-/// Lines of text give sharp peaks in the row totals if the angle is right.
-fn skew(dark: &[(f32, f32)], h: u32) -> f32 {
-    let score = |degrees: f32| {
+/// Lines of text give sharp peaks in the row totals if the angle is right. Returns the angle if it is certain, and the
+/// best one in any case.
+fn skew(dark: &[(f32, f32)], h: u32) -> (f32, f32) {
+    let rows = |degrees: f32| {
         let (sin, cos) = degrees.to_radians().sin_cos();
         let mut rows = vec![0f32; h as usize * 2];
         for (x, y) in dark {
@@ -597,7 +626,11 @@ fn skew(dark: &[(f32, f32)], h: u32) -> f32 {
                 *v += 1.0;
             }
         }
-        rows.windows(2)
+        rows
+    };
+    let score = |degrees: f32| {
+        rows(degrees)
+            .windows(2)
             .map(|p| match p {
                 [a, b] => (a - b) * (a - b),
                 _ => 0.0,
@@ -615,10 +648,26 @@ fn skew(dark: &[(f32, f32)], h: u32) -> f32 {
     let fine = best(coarse, 0.1, 6);
     // Only suggest a correction if it is visible and clearly better than leaving the page alone
     if fine.abs() < 0.25 || fine.abs() > 14.9 || score(fine) < score(0.0) * 1.15 {
-        0.0
-    } else {
-        fine
+        return (0.0, 0.0);
     }
+    // A slanted signature or drawing looks like a crooked line as well. The further the page would be turned, the more
+    // lines have to agree.
+    let certain = lines(&rows(fine)) as f32 >= 2.0 + fine.abs();
+    (if certain { fine } else { 0.0 }, fine)
+}
+
+/// Number of separate lines in the row totals
+fn lines(rows: &[f32]) -> usize {
+    let used = rows.iter().filter(|v| **v > 0.0).count().max(1);
+    let mean = rows.iter().sum::<f32>() / used as f32;
+    let (mut count, mut inside) = (0, false);
+    for v in rows {
+        if !inside && *v > mean {
+            count += 1;
+        }
+        inside = *v > if inside { mean * 0.5 } else { mean };
+    }
+    count
 }
 
 /// Places images in their real size on a white sheet, one below the other. Too large ones are scaled down.
