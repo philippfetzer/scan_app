@@ -54,6 +54,12 @@ pub fn system_folder() -> PathBuf {
     }
 }
 
+/// Windows does not rename or delete the working folder of a program. The app starts the installer from the program folder,
+/// and "Installed apps" may do the same with the remover.
+pub fn step_out() {
+    let _ = std::env::set_current_dir(system_folder());
+}
+
 /// One of the small programs of Windows, without a window
 fn tool(name: &str) -> Command {
     let folder = system_folder();

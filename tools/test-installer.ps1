@@ -8,7 +8,9 @@ $link = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Me.Scan.lnk"
 if (Test-Path $target) { throw 'Me.Scan is already installed here.' }
 function Assert($ok, [string]$text) { if (!$ok) { throw "Failed: $text" }; Write-Output "ok: $text" }
 function Invoke-Quiet([string]$File) {
-    $p = Start-Process $File -ArgumentList '--quiet' -PassThru
+    # Older versions of the app start the installer in the program folder
+    $folder = if (Test-Path $target) { $target } else { $env:TEMP }
+    $p = Start-Process $File -ArgumentList '--quiet' -WorkingDirectory $folder -PassThru
     if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$File does not end" }
     $p.ExitCode
 }

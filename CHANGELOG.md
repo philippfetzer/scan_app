@@ -4,6 +4,22 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-30
+
+This version repairs updating from inside the app.
+
+### Fixed
+
+- Updating from inside the app works again if Me.Scan was opened from the start menu. Before, the installer said that Windows prevented a change, and the old version stayed.
+
+### Known issues
+
+- Printing, copying and cancelling were tested against a simulated printer. On paper, only the prototype was tried.
+- After it was connected with version 1.0.0, the printer may answer the button on the printer about 30 seconds late. Switching the printer off and on once helps.
+- Other devices in the same network can still imitate a press of the button on the printer. The page then stays on this PC, and a notice appears.
+- Text recognition is not available for Hindi.
+- The button on the printer needs a network that Windows treats as private.
+
 ## [1.0.1] - 2026-12-30
 
 Corrections after a complete review and a security audit. An update is recommended for everybody.
@@ -111,6 +127,7 @@ The first release: everything the Epson ET-2950 can do over the network, in one 
 - The button on the printer needs a network that Windows treats as private.
 - The x64 version on an ARM64 PC can crash while closing after it has drawn a PDF. Use the ARM64 version there.
 
-[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.1...dev
+[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.2...dev
+[1.0.2]: https://github.com/philippfetzer/scan_app/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/philippfetzer/scan_app/releases/tag/v1.0.0
