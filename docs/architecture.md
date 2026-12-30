@@ -58,15 +58,15 @@ Data is stored in `%LOCALAPPDATA%\Me.Scan`. Set `MESCAN_DATA` to use another fol
 | `pairing` | Setup and finding the printer again after an address change |
 | `escl`, `epson` | Scanning, and freeing the scanner after a button press |
 | `push_scan` | "Scan to Computer" from the printer's panel |
-| `printing` | PWG raster, one job per copy |
+| `printing` | PWG raster, one job per copy, sends and watches it |
 | `nozzle_check` | Prints the nozzle pattern |
 
 Rules of the crate:
 
-- Every reply has a size limit and a total deadline, every wait can be cancelled.
+- Every reply has a size limit and a total deadline, every wait can be cancelled. Sending a print job is limited by silence instead, because the printer takes the data only as fast as it prints.
 - A scan job is always closed again, whether it succeeds, fails, is cancelled or panics. The app stores the address of the job before the image is fetched, so it can close the job after a crash.
 - An image is only handed over once it was decoded completely and matches the job. The crate always fetches JPEG, because a truncated JPEG can be detected. PDFs are created from the checked image.
-- Once the first byte of a job was sent, sending cannot be cancelled. If the reply gets lost, the crate reports `ReplyLost` and never retries on its own.
+- A print job is created empty, so its number is known before the pages are sent. Cancelling stops the transfer and the job, and success is only reported once the printer confirms it. If the state stays unclear, the crate reports `ReplyLost` and never sends a job again.
 - Only button presses go through a throttle: one scan at a time, a minimum gap and an hourly limit.
 
 `vendor/schannel` is a copy of the `schannel` crate with one change, explained in [CHANGES.md](../vendor/schannel/CHANGES.md).
@@ -76,7 +76,7 @@ Rules of the crate:
 - The tray process loads no user interface library. Everything that needs more memory for a moment, such as a scan or the search for updates, runs in a process of its own that ends again.
 - Previews are decoded at the size they are shown. Windows shrinks a JPEG while reading it, so a page at 1200 dpi needs 45 MB instead of 430 MB.
 - Only covers that are visible are loaded, one after the other.
-- While everything works, the tray looks after the printer every five minutes. If the printer is off, the pauses grow from 20 seconds to two minutes. Windows reports network changes, so waiting costs nothing.
+- While everything works, the tray looks after the printer every five minutes. If the printer is off, the pauses grow from 20 seconds to five minutes. A network change or waking up starts again with 20 seconds.
 - The installer leaves out parts of the Windows App Runtime that Me.Scan never loads, see `archive.rs`, and stores the rest compressed. Windows unpacks the files while loading them.
 - The C runtime is part of the programs, nothing else has to be installed.
 

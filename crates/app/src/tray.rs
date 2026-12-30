@@ -35,10 +35,10 @@ const WM_NOTICE: u32 = WM_APP + 2;
 const POLL: Duration = Duration::from_secs(6 * 3600);
 /// Windows reports network changes and the service reports its own end, so this only catches what both miss
 const CHECK: Duration = Duration::from_secs(300);
-/// Search for a printer that does not answer: first and longest pause. Away from home the search would run all day,
-/// and coming home changes the network, which starts again with the first pause.
+/// Search for a printer that does not answer: first and longest pause. Away from home the search runs all
+/// day, but nothing tells us that a printer was switched on, so the pause must not get too long either.
 const RETRY: Duration = Duration::from_secs(20);
-const MOST: Duration = Duration::from_secs(1800);
+const MOST: Duration = Duration::from_secs(300);
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static NOTICE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
@@ -586,7 +586,6 @@ mod tests {
             .take(100)
             .collect();
         assert!(pauses[..4].iter().sum::<Duration>() <= Duration::from_secs(300));
-        assert!(pauses.iter().sum::<Duration>() > Duration::from_secs(40 * 3600));
-        assert_eq!(pauses[99], Duration::from_secs(1800));
+        assert_eq!(pauses[99], MOST);
     }
 }
