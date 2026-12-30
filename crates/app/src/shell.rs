@@ -18,7 +18,7 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{Registry::*, Threading::*},
+    System::{Registry::*, SystemInformation::GetSystemDirectoryW, Threading::*},
     UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
     UI::WindowsAndMessaging::SW_SHOWNORMAL,
 };
@@ -108,7 +108,7 @@ pub fn open(path: &Path) {
 
 pub fn show_in_folder(path: &Path) {
     // File names never contain quotes on Windows
-    let _ = Command::new("explorer.exe")
+    let _ = Command::new(system_folder().with_file_name("explorer.exe"))
         .raw_arg(format!("/select,\"{}\"", path.display()))
         .spawn();
 }
@@ -262,8 +262,12 @@ exit 10
 pub fn configure_firewall(enable: bool) -> i32 {
     let Ok(exe) = std::env::current_exe() else { return 1 };
     let netsh = |args: &str| {
-        Command::new(system_folder().join("netsh.exe"))
+        let folder = system_folder();
+        Command::new(folder.join("netsh.exe"))
             .raw_arg(format!("advfirewall firewall {args}"))
+            .env("PATH", &folder)
+            .env("SystemRoot", folder.parent().unwrap_or(&folder))
+            .current_dir(&folder)
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .is_ok_and(|s| s.success())
@@ -285,10 +289,15 @@ pub fn configure_firewall(enable: bool) -> i32 {
     i32::from(!ok)
 }
 
+/// Asked from Windows. Environment variables can be changed without administrator rights.
 fn system_folder() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
-        .join("System32")
+    let mut b = [0u16; 260];
+    // SAFETY: the length belongs to the buffer.
+    let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
+    match b.get(..n) {
+        Some(path) if n > 0 => String::from_utf16_lossy(path).into(),
+        _ => r"C:\Windows\System32".into(),
+    }
 }
 
 /// A signal between our own processes of this Windows session
@@ -359,4 +368,28 @@ pub fn take_request() -> String {
 /// Tells the tray process that settings have changed.
 pub fn settings_changed() {
     Signal::new("Settings").set();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs again as a process of its own whose environment points to another place.
+    #[test]
+    fn environment_variables_do_not_move_the_system_folder() {
+        if let Ok(expected) = std::env::var("MESCAN_EXPECTED_FOLDER") {
+            assert_eq!(system_folder(), PathBuf::from(expected));
+            return;
+        }
+        let ok = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell::tests::environment_variables_do_not_move_the_system_folder",
+            ])
+            .env("MESCAN_EXPECTED_FOLDER", system_folder())
+            .env("SystemRoot", r"C:\elsewhere")
+            .output()
+            .unwrap();
+        assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("1 passed"));
+    }
 }

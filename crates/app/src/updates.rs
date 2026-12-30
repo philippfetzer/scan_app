@@ -2,7 +2,7 @@
 use crate::{config, shell};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use update::{Error, Source, is_newer};
+use update::{Error, Manifest, Source, is_newer};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const DAY: i64 = 24 * 3600 * 1000;
@@ -13,6 +13,8 @@ pub struct State {
     checked: i64,
     /// Latest version that was found
     pub version: String,
+    /// Highest version whose signature was right. Releases only ever go up.
+    highest: String,
     /// Version the user does not want
     pub skipped: String,
     /// Version the tray has already announced
@@ -48,24 +50,38 @@ impl State {
         (is_newer(&self.version, CURRENT) && self.version != self.skipped).then_some(self.version.as_str())
     }
 
+    /// A signed list stays valid forever, so somebody could present an old one to hide a newer release.
+    /// `None` if this version is the latest one.
+    fn accept(&mut self, m: Manifest) -> Result<Option<Manifest>, Error> {
+        if is_newer(&self.highest, &m.version) || is_newer(CURRENT, &m.version) {
+            return Err(Error::Untrusted);
+        }
+        self.highest.clone_from(&m.version);
+        let found = Some(m).filter(|m| is_newer(&m.version, CURRENT));
+        self.version = found.as_ref().map(|m| m.version.clone()).unwrap_or_default();
+        Ok(found)
+    }
+
     fn due(&self, now: i64) -> bool {
         // A clock that was set back must not stop the search for years
         !(0..DAY).contains(&(now - self.checked))
     }
 }
 
-/// Asks for the latest release. `None` if this is the latest one.
-pub fn check() -> Result<Option<String>, Error> {
-    let r = Source::default().check(CURRENT);
+/// Asks for the latest release and remembers the answer. `None` if this is the latest one.
+fn latest(source: &Source) -> Result<Option<Manifest>, Error> {
+    let r = source.latest();
     let mut s = State::load();
     if r != Err(Error::Offline) {
         s.checked = document::session::now();
     }
-    if let Ok(found) = &r {
-        s.version = found.as_ref().map(|m| m.version.clone()).unwrap_or_default();
-    }
+    let r = r.and_then(|m| s.accept(m));
     s.save();
-    r.map(|m| m.map(|m| m.version))
+    r
+}
+
+pub fn check() -> Result<Option<String>, Error> {
+    latest(&Source::default()).map(|m| m.map(|m| m.version))
 }
 
 /// For the tray: runs in a process of its own, so that the tray stays small. Prints a version to announce.
@@ -137,5 +153,23 @@ mod tests {
         s.version = CURRENT.into();
         assert_eq!(s.offer(), None);
         assert!(!s.due(10 * DAY + 1) && s.due(11 * DAY) && s.due(9 * DAY));
+    }
+
+    #[test]
+    fn an_older_release_is_not_the_latest_one() {
+        let release = |version: &str| Manifest {
+            version: version.into(),
+            files: Default::default(),
+        };
+        // The state of 1.0.0 knows no highest version
+        let mut s: State = serde_json::from_str(r#"{"checked":1,"version":""}"#).unwrap();
+        assert_eq!(s.accept(release(CURRENT)), Ok(None));
+        assert_eq!(s.accept(release("999.1.0")), Ok(Some(release("999.1.0"))));
+        for old in ["999.0.9", CURRENT, "0.9.0"] {
+            assert_eq!(s.accept(release(old)), Err(Error::Untrusted), "{old}");
+            assert_eq!(s.offer(), Some("999.1.0"), "the known release stays on offer");
+        }
+        assert!(s.accept(release("999.1.0")).is_ok());
+        assert_eq!(State::default().accept(release("0.9.0")), Err(Error::Untrusted));
     }
 }

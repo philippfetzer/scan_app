@@ -135,6 +135,11 @@ impl Source {
 
     /// The latest release if it is newer than `current`
     pub fn check(&self, current: &str) -> Result<Option<Manifest>, Error> {
+        Ok(Some(self.latest()?).filter(|m| is_newer(&m.version, current)))
+    }
+
+    /// The release that GitHub calls the latest one. Its signature is checked, its age is not.
+    pub fn latest(&self) -> Result<Manifest, Error> {
         let get = |name: &str| {
             let mut d = Vec::new();
             web::get(
@@ -149,8 +154,7 @@ impl Source {
         };
         let (manifest, signature) = (get("update.json")?, get("update.json.sig")?);
         let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
-        let m = verify(&manifest, &String::from_utf8_lossy(&signature), &keys)?;
-        Ok(Some(m).filter(|m| is_newer(&m.version, current)))
+        verify(&manifest, &String::from_utf8_lossy(&signature), &keys)
     }
 
     /// Fetches the installer for this PC into `folder`, which must belong to the user.
