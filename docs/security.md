@@ -37,13 +37,17 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 ## Installing and updates
 
 - The list of files of a release is signed with an Ed25519 key that is not stored on GitHub. The app knows the public key and a spare one, and installs nothing without a valid signature, size and checksum. See [releasing](releasing.md#updates).
-- The installer asks for administrator rights once. It loads libraries only from the Windows folder, never from the download folder.
+- An older list with a valid signature is refused as well, so nobody can hide a newer release by presenting an old one. The first download is only as safe as the GitHub account.
+- The installer asks for administrator rights once. It loads libraries only from the Windows folder, never from the download folder, and does not trust environment variables for any path.
 - It checks its whole content before it changes anything. The previous version stays until the new one is complete, and it comes back if a step fails.
-- The app is asked to close and never killed. If it is still scanning, nothing is installed.
+- The app is asked to close and never killed. If it is still scanning, or open for another signed-in user, nothing is installed.
+- The program folder contains a list of the installed files. Updating and removing only delete these, other files in the folder stay.
+- Removing deletes the program, the start menu entry, the firewall rule and the automatic start of all users who are signed in. For other users an entry without effect remains. Scans and settings stay in `%LOCALAPPDATA%\Me.Scan` until the user deletes them.
 
 ## Dependencies
 
-- Versions are pinned in `Cargo.lock`. `cargo deny` checks known vulnerabilities, licences and sources on every pull request and once a week.
+- Versions are pinned in `Cargo.lock`. `cargo deny` checks known vulnerabilities, licences and sources. It runs with `tools\check.ps1` on the maintainer's PC, before every release at the latest. Nothing runs by itself.
+- The files of the Windows App Runtime are compared with the checksums in `crates/setup/runtime.txt` before they go into an installer.
 - `vendor/schannel` is not covered by the automatic check, because it is a local copy. It has to be checked by hand before every release.
 
 ## Limits

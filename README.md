@@ -28,7 +28,7 @@
 2. Start it. The installers have no Windows certificate yet, so SmartScreen warns about an unknown publisher: choose **More info → Run anyway**.
 3. Me.Scan opens, finds the printer and is ready.
 
-New versions are offered inside the app. To remove it, use **Settings → Apps → Installed apps**. Your scans are kept.
+New versions are offered inside the app. To remove it, use **Settings → Apps → Installed apps**. Your scans are kept. The licences of all libraries are in `THIRD-PARTY.txt` in the program folder.
 
 The [roadmap](docs/roadmap.md) shows what is done and what comes next.
 
@@ -52,7 +52,7 @@ cargo build
 cargo test --profile checked
 ```
 
-To build your own installer in `target\package`:
+To build your own installer in `target\package`, also with Python on PATH:
 
 ```powershell
 .\tools\package.ps1
