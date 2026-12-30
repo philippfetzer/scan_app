@@ -26,9 +26,16 @@ pub enum What {
 pub struct Sheet {
     number: u64,
     picture: Option<Result<(EncodedImage, u32), document::Error>>,
+    timer: Option<ComponentTimer>,
 }
 
 impl Sheet {
+    /// Draws after a pause, not with every letter of a password. Trying a password takes time on purpose.
+    pub(super) fn wait(&mut self, c: &Ctx) {
+        self.number = ticket();
+        self.timer = Some(c.set_timeout(Duration::from_millis(500), Msg::DrawSheet));
+    }
+
     fn drawn(&self) -> Option<&(EncodedImage, u32)> {
         self.picture.as_ref()?.as_ref().ok()
     }
@@ -246,12 +253,17 @@ impl Main {
     pub(super) fn preview_sheet(&mut self, c: &Ctx) {
         let number = ticket();
         self.print.sheet.number = number;
+        self.print.sheet.timer = None;
         let Some(source) = self.print.source.clone() else {
             self.print.sheet.picture = None;
             return;
         };
         let (password, colour) = (self.print.password.clone(), self.print.colour);
-        c.spawn_background(move |_| Msg::Sheet(number, first_sheet(&source, &password, colour)));
+        c.spawn_background(move |_| {
+            careful(Msg::Sheet(number, document_broken()), || {
+                Msg::Sheet(number, first_sheet(&source, &password, colour))
+            })
+        });
     }
 
     pub(super) fn sheet_ready(&mut self, number: u64, picture: Result<(EncodedImage, u32), document::Error>) {
@@ -299,11 +311,13 @@ impl Main {
             c.completion(),
         );
         c.spawn_background(move |_| {
-            Msg::Printed(raster(&source, &password, s, &cancel).and_then(|r| {
-                print(printer, &r, copies, &cancel, |s| {
-                    let _ = progress.clone().complete(Msg::PrintProgress(s));
-                })
-            }))
+            careful(Msg::Printed(Err(t("error-system").into())), || {
+                Msg::Printed(raster(&source, &password, s, &cancel).and_then(|r| {
+                    print(printer, &r, copies, &cancel, |s| {
+                        let _ = progress.clone().complete(Msg::PrintProgress(s));
+                    })
+                }))
+            })
         });
     }
 

@@ -61,6 +61,7 @@ struct Shown {
     number: u64,
 }
 
+#[derive(Clone)]
 pub struct Target {
     pub purpose: Purpose,
     pub session: Option<String>,
@@ -323,8 +324,10 @@ impl Editor {
             let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
             let (id, dpi, wish) = (p.id.clone(), p.dpi, target.wish);
             c.spawn_background(move |_| {
-                let found = store.original(&session, &id).ok().and_then(|j| wish.examine(&j, dpi));
-                Msg::Edit(Edit::Examined(instance, id, found))
+                careful(Msg::Edit(Edit::Examined(instance, id.clone(), None)), || {
+                    let found = store.original(&session, &id).ok().and_then(|j| wish.examine(&j, dpi));
+                    Msg::Edit(Edit::Examined(instance, id, found))
+                })
             });
         }
         if self.hands_free && can_continue && target.purpose != Purpose::Replace {
@@ -383,16 +386,17 @@ impl Editor {
             self.tool.is_none(),
         );
         c.spawn_background(move |_| {
-            let r = (|| -> document::Result<Preview> {
+            let work = || -> document::Result<Preview> {
                 let base = match base {
                     Some(b) => b,
                     None => Arc::new(imaging::decode_reduced(&store.original(&session, &p.id)?, 1600)?),
                 };
-                let i = imaging::render((*base).clone(), &p.steps, crop);
+                let i = imaging::render(hidden((*base).clone(), &p), &p.steps, crop);
                 let size = i.dimensions();
                 let jpeg = imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(i), 88)?;
                 Ok(Preview { base, jpeg, size })
-            })();
+            };
+            let r = careful(document_broken(), work);
             Msg::Edit(Edit::Previewed(instance, generation, p.id, r.ok()))
         });
     }
@@ -416,12 +420,12 @@ impl Editor {
         let base = self.base.as_ref().filter(|b| b.0 == p.id).map(|b| b.1.clone());
         let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
         c.spawn_background(move |_| {
-            let jpeg = match base {
-                Some(base) => thumbnail(imaging::reduced(&base, 480), &p.steps),
+            let jpeg = careful(document_broken(), || match base {
+                Some(base) => thumbnail(imaging::reduced(&base, 480), &p),
                 None => store
                     .original(&session, &p.id)
-                    .and_then(|o| thumbnail(imaging::decode_reduced(&o, 480)?, &p.steps)),
-            };
+                    .and_then(|o| thumbnail(imaging::decode_reduced(&o, 480)?, &p)),
+            });
             Msg::Edit(Edit::Thumb(instance, p.id, p.steps, jpeg.unwrap_or_default()))
         });
     }
@@ -458,17 +462,20 @@ const EMPTY: &[u8] = &[
     1, 0, 0x1b, 0xb6, 0xee, 0x56, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-fn thumbnail(small: image::RgbImage, steps: &Steps) -> document::Result<Vec<u8>> {
-    let i = imaging::shrink(imaging::render(small, steps, true), 200);
+/// Around black areas the preview shows the same paper as the finished page
+fn hidden(mut small: image::RgbImage, p: &Page) -> image::RgbImage {
+    imaging::hide_reduced(&mut small, &p.steps, (p.width, p.height));
+    small
+}
+
+fn thumbnail(small: image::RgbImage, p: &Page) -> document::Result<Vec<u8>> {
+    let i = imaging::shrink(imaging::render(hidden(small, p), &p.steps, true), 200);
     imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(i), 80)
 }
 
 /// Small picture of the first page for the list of scans
 pub fn cover(store: &Store, session: &str, p: &Page) -> document::Result<Vec<u8>> {
-    thumbnail(
-        imaging::decode_reduced(&store.original(session, &p.id)?, 480)?,
-        &p.steps,
-    )
+    thumbnail(imaging::decode_reduced(&store.original(session, &p.id)?, 480)?, p)
 }
 
 /// Picture of the sheet as it will be printed, small enough for the screen
@@ -480,7 +487,7 @@ pub fn sheet_preview(set: &PageSet, sheet: (u32, u32), dpi: u32) -> document::Re
     let real = (f64::from(p.dpi) * f64::from(small.width()) / f64::from(w.max(1)))
         .round()
         .max(1.0) as u32;
-    let i = imaging::render(small, &p.steps, true);
+    let i = imaging::render(hidden(small, p), &p.steps, true);
     let i = if i.width() > i.height() {
         image::imageops::rotate90(&i)
     } else {

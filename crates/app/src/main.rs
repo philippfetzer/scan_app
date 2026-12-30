@@ -18,8 +18,12 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--firewall") => std::process::exit(shell::configure_firewall(true)),
         Some("--firewall-off") => std::process::exit(shell::configure_firewall(false)),
+        // Reads one unknown PDF with little memory, see `document::guard`
+        Some("--check-pdf") => std::process::exit(document::guard::serve()),
         _ => {}
     }
+    // Without a path no PDF is read at all
+    document::guard::use_program(std::env::current_exe().unwrap_or_default(), &["--check-pdf"]);
     // Only the place in the code, the message could contain document names
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| {

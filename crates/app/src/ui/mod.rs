@@ -40,6 +40,20 @@ fn ticket() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// For work in the background. A panic there would end the whole app without a word, so it becomes the message `broken`.
+/// The place in the code is in the log.
+fn careful<M>(broken: M, work: impl FnOnce() -> M) -> M {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(broken)
+}
+
+fn printer_broken<T>() -> Result<T, printer::Error> {
+    Err(printer::Error::System("panic".into()))
+}
+
+fn document_broken<T>() -> Result<T, document::Error> {
+    Err(document::Error::System("panic".into()))
+}
+
 type Change<T> = Box<dyn FnOnce(&mut T) + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,6 +170,7 @@ pub enum Msg {
     // Printing
     PrintForm(Change<print::Form>),
     PrintSession,
+    DrawSheet,
     Sheet(u64, Result<(EncodedImage, u32), document::Error>),
     Cover(sessions::Cover),
     Print,
@@ -348,9 +363,12 @@ impl Main {
                 self.searching = true;
                 self.found = None;
                 c.spawn_background(|_| {
-                    Msg::Found(
-                        printer::discovery::discover(Duration::from_secs(4), &CancelToken::new()).unwrap_or_default(),
-                    )
+                    careful(Msg::Found(Vec::new()), || {
+                        Msg::Found(
+                            printer::discovery::discover(Duration::from_secs(4), &CancelToken::new())
+                                .unwrap_or_default(),
+                        )
+                    })
                 });
             }
             Msg::Found(f) => {
@@ -363,7 +381,9 @@ impl Main {
                     self.searching = true;
                     self.notice = None;
                     c.spawn_background(move |_| {
-                        Msg::Paired(pairing::pair(ip, printer::Ports::default(), &CancelToken::new()))
+                        careful(Msg::Paired(printer_broken()), || {
+                            Msg::Paired(pairing::pair(ip, printer::Ports::default(), &CancelToken::new()))
+                        })
                     });
                 }
                 None => self.fail(t("pair-address-invalid")),
@@ -487,12 +507,15 @@ impl Main {
             }
             Msg::Exported(job, r) => self.exported(job, r),
             Msg::PrintForm(change) => {
-                let old = (self.print.colour, self.print.password.clone());
+                let (colour, password) = (self.print.colour, self.print.password.clone());
                 change(&mut self.print);
-                if old != (self.print.colour, self.print.password.clone()) {
+                if password != self.print.password {
+                    self.print.sheet.wait(c);
+                } else if colour != self.print.colour {
                     self.preview_sheet(c);
                 }
             }
+            Msg::DrawSheet => self.preview_sheet(c),
             Msg::Sheet(number, picture) => self.sheet_ready(number, picture),
             Msg::Cover(m) => self.covered(m, c),
             Msg::PrintSession => {
@@ -578,7 +601,11 @@ impl Main {
             Msg::SaveName => self.save_name(),
             Msg::CheckUpdate if !matches!(self.update, Search::Loading | Search::Installing) => {
                 self.update = Search::Checking;
-                c.spawn_background(|_| Msg::UpdateChecked(updates::check()));
+                c.spawn_background(|_| {
+                    careful(Msg::UpdateChecked(Err(update::Error::Storage)), || {
+                        Msg::UpdateChecked(updates::check())
+                    })
+                });
             }
             Msg::CheckUpdate => {}
             Msg::UpdateChecked(r) => {
@@ -623,7 +650,11 @@ impl Main {
         }
         self.update = Search::Loading;
         self.notice = None;
-        c.spawn_background(|_| Msg::UpdateReady(updates::download()));
+        c.spawn_background(|_| {
+            careful(Msg::UpdateReady(Err(update::Error::Storage)), || {
+                Msg::UpdateReady(updates::download())
+            })
+        });
     }
 
     /// The download took a while and the user went on working, so everything is checked again.
@@ -641,7 +672,11 @@ impl Main {
         if let Some(e) = &mut self.editor {
             e.stop_timer();
         }
-        c.spawn_background(move |_| Msg::UpdateEnded(updates::install(&ready)));
+        c.spawn_background(move |_| {
+            careful(Msg::UpdateEnded(Err(update::Error::Storage)), || {
+                Msg::UpdateEnded(updates::install(&ready))
+            })
+        });
     }
 
     /// The installer is about to close the app. Tells the user that nothing new can start.
@@ -684,7 +719,11 @@ impl Main {
             return;
         }
         self.checking = true;
-        c.spawn_background(|_| Msg::Condition(machine::condition(&CancelToken::new())));
+        c.spawn_background(|_| {
+            careful(Msg::Condition(printer_broken()), || {
+                Msg::Condition(machine::condition(&CancelToken::new()))
+            })
+        });
     }
 
     fn reload_sessions(&mut self) {
@@ -773,7 +812,7 @@ impl Main {
     fn inspect_rules(&mut self, c: &Ctx) {
         let id = ticket();
         self.rules = (id, None);
-        c.spawn_background(move |_| Msg::Rules(id, shell::firewall_rules()));
+        c.spawn_background(move |_| careful(Msg::Rules(id, None), || Msg::Rules(id, shell::firewall_rules())));
     }
 
     fn go(&mut self, tab: Tab, c: &Ctx) {
@@ -888,10 +927,12 @@ impl Main {
             } else {
                 Area::A4
             };
-            let result = machine::scan(dpi, colour, area, false, &cancel, |p| {
-                let _ = progress.clone().complete(Msg::Phase(p));
-            });
-            Msg::Scanned(target, result)
+            careful(Msg::Scanned(target.clone(), printer_broken()), || {
+                let result = machine::scan(dpi, colour, area, false, &cancel, |p| {
+                    let _ = progress.clone().complete(Msg::Phase(p));
+                });
+                Msg::Scanned(target, result)
+            })
         });
     }
 
@@ -1012,11 +1053,13 @@ impl Main {
                 let cancel = CancelToken::new();
                 self.job = Some(PrintJob::new(cancel.clone()));
                 c.spawn_background(move |_| {
-                    let r = machine::with_printer(&cancel, |p| printer::nozzle_check::print(p, &cancel));
-                    match r {
-                        Ok(_) => Msg::NozzleSent,
-                        Err(e) => Msg::Printed(Err(i18n::printer_error(&e))),
-                    }
+                    careful(Msg::Printed(Err(t("error-system").into())), || {
+                        let r = machine::with_printer(&cancel, |p| printer::nozzle_check::print(p, &cancel));
+                        match r {
+                            Ok(_) => Msg::NozzleSent,
+                            Err(e) => Msg::Printed(Err(i18n::printer_error(&e))),
+                        }
+                    })
                 });
             }
             Some(Dialog::TurnCard) => {
@@ -1343,3 +1386,12 @@ impl Main {
 
 #[cfg(test)]
 mod review_checks;
+
+#[test]
+fn a_panic_in_the_background_becomes_a_message() {
+    assert_eq!(careful("broken", || "done"), "done");
+    let none: Vec<&str> = Vec::new();
+    #[allow(clippy::indexing_slicing)]
+    let r = careful("broken", || none[0]);
+    assert_eq!(r, "broken");
+}

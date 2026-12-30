@@ -102,7 +102,7 @@ Rules of the crate:
 |---|---|---|
 | User interface | `windows-reactor` (WinUI 3) | Real Windows controls, follows light and dark. Still a preview, so the version is pinned and the interface stays separate. |
 | Encryption | Windows TLS via `native-tls` | No second TLS library, small executable |
-| PDFs | `lopdf` | One library for creating, appending and encrypting. The scanned JPEG goes into the file unchanged. |
+| PDFs | `lopdf` | One library for creating, appending and encrypting. The scanned JPEG goes into the file without encoding it again. |
 | Text recognition | `Windows.Media.Ocr` | Works offline. Windows offers no Hindi, Tesseract may follow. |
 | Reading PDFs for printing | `Windows.Data.Pdf` | Part of Windows |
 | Printing | IPP with PWG raster | Same path as status and nozzle check, full control over the job |

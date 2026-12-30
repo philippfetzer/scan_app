@@ -1,7 +1,7 @@
 //! Turns PDF pages and image files into pixels for printing. Windows does the drawing.
-use crate::{Error, Result, apartment::Apartment, imaging, pdf};
+use crate::{Error, Result, apartment::Apartment, guard, imaging, pdf};
 use image::{RgbImage, imageops};
-use std::{cell::RefCell, path::Path};
+use std::{borrow::Cow, cell::RefCell, path::Path};
 use windows::{
     Data::Pdf::{PdfDocument, PdfPageRenderOptions},
     Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
@@ -87,9 +87,12 @@ const MAX_TIFF: usize = 1000;
 impl Source {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self> {
         if std::fs::metadata(path)?.len() > MAX_FILE {
-            return Err(Error::Image);
+            return Err(Error::TooLarge);
         }
-        let data = std::fs::read(path)?;
+        Self::read(std::fs::read(path)?, password)
+    }
+
+    pub fn read(data: Vec<u8>, password: Option<&str>) -> Result<Self> {
         if !data
             .get(..1024.min(data.len()))
             .unwrap_or_default()
@@ -106,7 +109,10 @@ impl Source {
         }
         // Windows cannot open every kind of encryption, so it gets the content without protection, in memory only
         let data = match password {
-            Some(p) => pdf::unprotected(&data, p)?,
+            Some(p) => {
+                guard::probe(&data, password)?;
+                pdf::unprotected(&data, p)?
+            }
             None => data,
         };
         let apartment = Apartment::enter()?;
@@ -127,8 +133,10 @@ impl Source {
                 document,
                 _apartment: apartment,
             })),
-            Err(_) if matches!(pdf::load(&data, None), Err(Error::PasswordNeeded)) => Err(Error::PasswordNeeded),
-            Err(_) => Err(Error::PdfDamaged),
+            Err(_) => Err(match guard::probe(&data, None).and_then(|()| pdf::load(&data, None)) {
+                Err(e @ (Error::PasswordNeeded | Error::TooLarge)) => e,
+                _ => Error::PdfDamaged,
+            }),
         }
     }
 
@@ -143,8 +151,8 @@ impl Source {
     /// Draws a page so that it fits the sheet. Landscape pages are turned.
     pub fn sheet(&self, page: u32, sheet: (u32, u32)) -> Result<RgbImage> {
         let mut i = match self {
-            Self::Image(i) => (**i).clone(),
-            Self::Tiff(t) => t.page(page)?,
+            Self::Image(i) => Cow::Borrowed(&**i),
+            Self::Tiff(t) => Cow::Owned(t.page(page)?),
             Self::Pdf(d) => {
                 let p = d.document.GetPage(page)?;
                 let s = p.Size()?;
@@ -165,15 +173,24 @@ impl Source {
                 reader.LoadAsync(size)?.join()?;
                 let mut data = vec![0u8; size as usize];
                 reader.ReadBytes(&mut data)?;
-                imaging::decode(&data)?
+                Cow::Owned(imaging::decode(&data)?)
             }
         };
+        // Large pictures are reduced before anything else needs a copy of them
+        let edge = sheet.0.max(sheet.1);
+        if i.width().max(i.height()) > edge {
+            i = Cow::Owned(imaging::reduced(&i, edge));
+        }
         if (i.width() > i.height()) != (sheet.0 > sheet.1) && i.width() != i.height() {
-            i = imageops::rotate90(&i);
+            i = Cow::Owned(imageops::rotate90(&*i));
         }
         let k = (f64::from(sheet.0) / f64::from(i.width())).min(f64::from(sheet.1) / f64::from(i.height()));
         // `compose` scales by the resolution: choose it so that the picture just fits
         let from = 100_000;
-        Ok(imaging::compose(sheet, &[(i, from)], (f64::from(from) * k) as u32))
+        Ok(imaging::compose(
+            sheet,
+            &[(i.into_owned(), from)],
+            (f64::from(from) * k) as u32,
+        ))
     }
 }

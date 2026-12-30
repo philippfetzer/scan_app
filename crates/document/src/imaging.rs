@@ -1,11 +1,13 @@
 //! Page clean-up. The original never changes: [`render`] always starts from it and applies the steps in a fixed order.
-use crate::Result;
+pub use crate::hiding::hide_reduced;
+use crate::{Error, Result};
 use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, Rgb, RgbImage, imageops};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
 /// The scanner delivers at most 10200 x 14040 pixels at 1200 dpi.
 const MAX_EDGE: u32 = 16_000;
+const MAX_PIXELS: u64 = 150_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -68,9 +70,15 @@ fn reader(d: &[u8]) -> Result<impl ImageDecoder + '_> {
     let mut l = image::Limits::default();
     l.max_image_width = Some(MAX_EDGE);
     l.max_image_height = Some(MAX_EDGE);
-    l.max_alloc = Some(1 << 30);
+    // Four bytes for every pixel and a little more
+    l.max_alloc = Some(MAX_PIXELS * 4 + (64 << 20));
     r.limits(l);
-    Ok(r.into_decoder()?)
+    let d = r.into_decoder()?;
+    let (w, h) = d.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    Ok(d)
 }
 
 pub fn size(d: &[u8]) -> Result<(u32, u32)> {
@@ -280,8 +288,7 @@ pub fn render(mut i: RgbImage, s: &Steps, crop: bool) -> RgbImage {
         _ => i,
     };
     let continue_edge = s.clean || s.mode == Mode::BlackWhite;
-    let margin = room(&i, s.margin);
-    let turns = |degrees: f32| degrees.is_finite() && degrees.abs() > 0.01;
+    let margin = room(i.dimensions(), s.margin);
     let mut frame = s.crop.filter(|_| crop);
     let anchor = if s.redact.is_empty() { s.angle } else { s.mask_angle };
     if turns(anchor) || margin > 0 {
@@ -302,7 +309,8 @@ pub fn render(mut i: RgbImage, s: &Steps, crop: bool) -> RgbImage {
             continue_edge,
         );
     }
-    // Before everything else, so that the hidden content cannot influence the rest
+    // Before everything else, so that the hidden content cannot influence the rest. In a file it is gone already, see
+    // [`crate::hiding`].
     for f in &s.redact {
         let (x, y, w, h) = pixels(*f, i.dimensions());
         for y in y..y + h {
@@ -348,7 +356,7 @@ fn luma([r, g, b]: [u8; 3]) -> u8 {
 }
 
 /// Position and size in pixels, always at least one pixel and inside the image
-fn pixels(f: Frame, (w, h): (u32, u32)) -> (u32, u32, u32, u32) {
+pub(crate) fn pixels(f: Frame, (w, h): (u32, u32)) -> (u32, u32, u32, u32) {
     let [l, t, r, b] = f.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
     let edge = |v: f32, n: u32| (v * n as f32).round() as u32;
     let x = edge(l.min(r), w).min(w.saturating_sub(1));
@@ -361,10 +369,15 @@ fn pixels(f: Frame, (w, h): (u32, u32)) -> (u32, u32, u32, u32) {
     )
 }
 
+/// Whether this angle is worth turning the page
+pub(crate) fn turns(degrees: f32) -> bool {
+    degrees.is_finite() && degrees.abs() > 0.01
+}
+
 /// Pixels to add on every side
-fn room(i: &RgbImage, margin: f32) -> u32 {
+pub(crate) fn room((w, h): (u32, u32), margin: f32) -> u32 {
     if margin.is_finite() {
-        (margin.clamp(0.0, 0.4) * i.width().max(i.height()) as f32).round() as u32
+        (margin.clamp(0.0, 0.4) * w.max(h) as f32).round() as u32
     } else {
         0
     }
@@ -682,14 +695,13 @@ pub fn compose(sheet: (u32, u32), images: &[(RgbImage, u32)], dpi: u32) -> RgbIm
             (f64::from(i.width()) * k).round().max(1.0) as u32,
             (f64::from(i.height()) * k).round().max(1.0) as u32,
         );
-        let scaled = if (w, h) == i.dimensions() {
-            i.clone()
-        } else {
-            imageops::resize(i, w, h, imageops::FilterType::Triangle)
-        };
+        // Most of the way without another large image
+        let small = (w.max(h) < i.width().max(i.height())).then(|| reduced(i, w.max(h)));
+        let near = small.as_ref().unwrap_or(i);
+        let exact = ((w, h) != near.dimensions()).then(|| imageops::resize(near, w, h, imageops::FilterType::Triangle));
         imageops::replace(
             &mut out,
-            &scaled,
+            exact.as_ref().unwrap_or(near),
             (i64::from(sheet.0) - i64::from(w)) / 2,
             i64::from(part) * n as i64 + (i64::from(part) - i64::from(h)) / 2,
         );

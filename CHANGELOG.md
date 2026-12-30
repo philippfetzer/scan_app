@@ -14,6 +14,9 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 - Me.Scan asks before it closes while something is running or not saved yet, also during an update.
 - Pages are no longer added to a PDF if that would remove its restrictions or its second password.
+- Adding pages to a PDF leaves out scripts, actions that start programs, and attached files, and says so before. Web links stay.
+- Exported JPEGs, and PDFs in the best quality, no longer contain comments or other data around the picture.
+- A hint appears for passwords with fewer than 8 characters.
 - Hands-free scanning stops after a blank page.
 - Disconnecting the printer also switches off scanning from the printer.
 - The search for printers says if several printers or unusually many devices answer.
@@ -30,6 +33,10 @@ Scans and documents
 - Damaged or partly lost sessions repair themselves. Those that cannot be opened stay in the list and say why, and lost pages are counted.
 - Deleting a session removes all of it or nothing.
 - A frame or black area that was not confirmed is no longer dropped silently.
+- Black areas leave no trace of what was under them. Before, faint shadows could remain in the pixels around them.
+- A manipulated PDF can no longer fill the memory or end the app, and large pictures need far less memory when printed.
+- An unexpected fault in the background ends with a message instead of closing the app.
+- Unfinished files that a power failure left in the target folder are removed after a day.
 - Saved JPEGs contain their resolution, and saving works in folders with very long paths.
 
 Printing and the printer

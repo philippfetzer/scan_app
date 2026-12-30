@@ -45,7 +45,11 @@ impl Component for Panel {
     type Message = Msg;
 
     fn create(_: &(), c: &ComponentContext<Self>) -> Self {
-        c.spawn_background(|_| Msg::Condition(machine::condition(&CancelToken::new())));
+        c.spawn_background(|_| {
+            super::careful(Msg::Condition(super::printer_broken()), || {
+                Msg::Condition(machine::condition(&CancelToken::new()))
+            })
+        });
         Self {
             condition: None,
             was_active: false,

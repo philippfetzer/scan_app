@@ -75,6 +75,9 @@ pub struct Form {
     pub cancel: CancelToken,
 }
 
+/// Letters of a password. Shorter ones can be found out by trying, but are allowed.
+const LONG_ENOUGH: usize = 8;
+
 const QUALITIES: [Quality; 3] = [Quality::Small, Quality::Medium, Quality::Best];
 
 impl Main {
@@ -103,17 +106,19 @@ impl Main {
         });
         let (set, language) = (e.pages(), push::text_language(&self.settings));
         c.spawn_background(move |_| {
-            let found = (|| {
-                let first = set.pages.first()?;
-                let words = document::recognition::recognise(&set.finished(first).ok()?, &language?).ok()?;
-                Some(out::name_suggestions(&words))
-            })()
-            .unwrap_or_default();
-            Msg::Export(Box::new(move |f| {
-                if f.dialog == dialog {
-                    f.suggestions = found
-                }
-            }))
+            careful(Msg::Export(Box::new(|_| {})), || {
+                let found = (|| {
+                    let first = set.pages.first()?;
+                    let words = document::recognition::recognise(&set.finished(first).ok()?, &language?).ok()?;
+                    Some(out::name_suggestions(&words))
+                })()
+                .unwrap_or_default();
+                Msg::Export(Box::new(move |f| {
+                    if f.dialog == dialog {
+                        f.suggestions = found
+                    }
+                }))
+            })
         });
     }
 
@@ -136,17 +141,19 @@ impl Main {
         let id = ticket();
         f.inspection = id;
         c.spawn_background(move |_| {
-            Msg::Inspected(
-                id,
-                (|| {
-                    let data = read_pdf(&path)?;
-                    let traits = pdf::inspect(&data, Some(password.as_str()).filter(|p| !p.is_empty()))?;
-                    Ok(Inspection {
-                        traits,
-                        data: std::sync::Arc::new(data),
-                    })
-                })(),
-            )
+            careful(Msg::Inspected(id, document_broken()), || {
+                Msg::Inspected(
+                    id,
+                    (|| {
+                        let data = read_pdf(&path)?;
+                        let traits = pdf::inspect(&data, Some(password.as_str()).filter(|p| !p.is_empty()))?;
+                        Ok(Inspection {
+                            traits,
+                            data: std::sync::Arc::new(data),
+                        })
+                    })(),
+                )
+            })
         });
     }
 
@@ -227,7 +234,8 @@ impl Main {
                 Ok(())
             };
             let mut no_text = false;
-            let result = (|| {
+            let mut work = || {
+                files::tidy(append.as_deref().and_then(std::path::Path::parent).unwrap_or(&folder));
                 if kind == Kind::Images {
                     let mut last = folder.clone();
                     for (n, p) in set.pages.iter().enumerate() {
@@ -254,10 +262,10 @@ impl Main {
                     )?);
                 }
                 no_text = language.is_some() && pages.iter().all(|p| p.words.is_empty());
-                if let Some(path) = append {
-                    let data = checked.ok_or(document::Error::InUse)?;
-                    let new = pdf::append(&data, Some(old.as_str()).filter(|p| !p.is_empty()), pages, at_start)?;
-                    return save_merged(&path, &data, &new);
+                if let Some(path) = &append {
+                    let data = checked.as_ref().ok_or(document::Error::InUse)?;
+                    let new = pdf::append(data, Some(old.as_str()).filter(|p| !p.is_empty()), pages, at_start)?;
+                    return save_merged(path, data, &new);
                 }
                 let now = document::session::now();
                 let meta = pdf::Meta {
@@ -268,7 +276,9 @@ impl Main {
                     password: password.as_deref(),
                 };
                 files::save_unique(&folder, &name, "pdf", &pdf::create(pages, &meta)?)
-            })();
+            };
+            // The job goes back with its answer in every case
+            let result = careful(document_broken(), &mut work);
             Msg::Exported(job, result.map(|path| Output { path, no_text }))
         });
     }
@@ -448,6 +458,10 @@ impl Main {
                     tf("append-info", &[("n", &i.traits.pages.to_string())]),
                 ),
             };
+            let note = match &f.inspected {
+                Some(Ok(i)) if i.traits.active => format!("{note} {}", t("append-active")),
+                _ => note,
+            };
             v.push(
                 InfoBar::new()
                     .is_open(true)
@@ -572,6 +586,9 @@ impl Main {
                     ))
                     .into(),
                 );
+                if (1..LONG_ENOUGH).contains(&f.password.chars().count()) {
+                    v.push(faint(t("password-short")).into());
+                }
             }
         }
         v.push(

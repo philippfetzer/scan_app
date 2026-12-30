@@ -36,8 +36,11 @@ impl Main {
         let Some((id, p)) = next else { return };
         self.covers.loading = true;
         c.spawn_background(move |_| {
-            let picture = editor::cover(&store, &id, &p).ok().map(EncodedImage::new);
-            Msg::Cover(Cover::Loaded(id, Box::new(p), picture))
+            let broken = Msg::Cover(Cover::Loaded(id.clone(), Box::new(p.clone()), None));
+            super::careful(broken, || {
+                let picture = editor::cover(&store, &id, &p).ok().map(EncodedImage::new);
+                Msg::Cover(Cover::Loaded(id, Box::new(p), picture))
+            })
         });
     }
 

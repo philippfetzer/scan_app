@@ -3,6 +3,7 @@ use crate::Result;
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -56,6 +57,32 @@ fn stage(folder: &Path, data: &[u8]) -> Result<Pending> {
         return Ok(pending);
     }
     Err(std::io::Error::from(ErrorKind::AlreadyExists).into())
+}
+
+/// Removes files that were never finished, for example because the power went. They contain documents without a name, and
+/// nobody would look for them. Another program or PC may be writing to the same folder, so only old ones go.
+pub fn tidy(folder: &Path) {
+    const OLD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    for e in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let ours = e.file_name().to_str().is_some_and(|n| {
+            let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+            n.strip_prefix(STAGED)
+                .and_then(|n| n.strip_suffix(".part"))
+                .and_then(|n| n.split_once('-'))
+                .is_some_and(|(a, b)| number(a) && number(b))
+        });
+        let old = || {
+            let m = e.metadata().ok()?;
+            Some(m.is_file() && m.modified().ok()?.elapsed().ok()? > OLD)
+        };
+        if ours && old() == Some(true) {
+            // Fails while somebody has the file open
+            let alone = OpenOptions::new().write(true).share_mode(0).open(e.path());
+            if alone.map(drop).is_ok() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// Replaces a file in one step after flushing the staged content.
@@ -233,6 +260,35 @@ mod tests {
         }
         assert_eq!(clean_name("Rechnung 2026-12-29"), "Rechnung 2026-12-29");
         assert_eq!(clean_name("con"), "Scan con");
+    }
+
+    #[test]
+    fn only_old_rests_of_our_own_are_removed() {
+        let d = std::env::temp_dir().join(format!("mescan-tidy-{}", std::process::id()));
+        fs::create_dir(&d).unwrap();
+        let hours = |n: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(n * 3600);
+        let file = |name: &str, age: u64| {
+            let f = File::create(d.join(name)).unwrap();
+            f.set_modified(hours(age)).unwrap();
+        };
+        file("~mescan-12-3.part", 48);
+        file("~mescan-12-4.part", 1);
+        file("~mescan-12-5.part", 48);
+        for other in [
+            "~mescan-x-3.part",
+            "~mescan-12.part",
+            "mescan-12-3.part",
+            "~mescan-1-2.pdf",
+            "a.part",
+        ] {
+            file(other, 48);
+        }
+        let busy = File::open(d.join("~mescan-12-5.part")).unwrap();
+        tidy(&d);
+        assert!(!d.join("~mescan-12-3.part").exists());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 7);
+        drop(busy);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

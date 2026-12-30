@@ -2,7 +2,7 @@
 //!
 //! The recognised text is written invisibly over the page image. It uses an embedded font whose characters are all
 //! empty, so every script works without shipping real fonts.
-use crate::{Error, Result, recognition::Word};
+use crate::{Error, Result, active, guard, recognition::Word};
 use lopdf::{
     Dictionary, Document, EncryptionState, EncryptionVersion, LoadOptions, Object, ObjectId, Permissions, Stream,
     StringFormat, dictionary,
@@ -49,6 +49,8 @@ pub struct Traits {
     pub form: bool,
     pub archive: bool,
     pub protected: bool,
+    /// Contains scripts, programs or attached files, which are not taken over
+    pub active: bool,
 }
 
 /// Year, month, day of a day count since 1970
@@ -324,10 +326,15 @@ pub fn create(pages: Vec<PdfPage>, meta: &Meta) -> Result<Vec<u8>> {
     finish(doc, meta.password, count)
 }
 
-/// Reads a PDF from an unknown source. A crash inside the library only means that the file is damaged.
+/// Far more than any real list of objects needs. Pictures do not count, they stay packed.
+const MAX_UNPACKED: usize = 32 << 20;
+
+/// Reads a PDF from an unknown source. A panic inside the library only means that the file is damaged. Running out of
+/// memory would end the program, see [`guard`].
 fn read(data: &[u8], password: Option<&str>) -> Result<Document> {
     let options = LoadOptions {
         password: password.map(str::to_owned),
+        max_decompressed_size: Some(MAX_UNPACKED),
         ..LoadOptions::default()
     };
     Ok(
@@ -342,6 +349,14 @@ pub(crate) fn load(data: &[u8], password: Option<&str>) -> Result<Document> {
         return Err(Error::PasswordNeeded);
     }
     Ok(doc)
+}
+
+/// Everything that [`open`] reads, for [`guard::serve`]
+pub(crate) fn rehearse(data: &[u8], password: Option<&str>) {
+    let _ = read(data, password);
+    if password.is_some() {
+        let _ = read(data, None);
+    }
 }
 
 fn traits(doc: &Document) -> Traits {
@@ -370,12 +385,14 @@ fn traits(doc: &Document) -> Traits {
         form: fields,
         archive: metadata.is_some_and(|m| m.windows(6).any(|w| w == b"pdfaid")),
         protected: doc.was_encrypted(),
+        active: false,
     }
 }
 
 /// Opens a PDF that is about to get more pages. The new file has one password for everything. If the old one has
 /// restrictions or a second password that is not known here, it would lose protection and is refused.
 fn open(data: &[u8], password: Option<&str>) -> Result<Document> {
+    guard::probe(data, password)?;
     let doc = load(data, password)?;
     let Some(state) = &doc.encryption_state else {
         return Ok(doc);
@@ -392,8 +409,15 @@ fn open(data: &[u8], password: Option<&str>) -> Result<Document> {
 
 /// Looks at a PDF before pages are added to it
 pub fn inspect(data: &[u8], password: Option<&str>) -> Result<Traits> {
-    let t = traits(&open(data, password)?);
-    if t.pages == 0 { Err(Error::PdfDamaged) } else { Ok(t) }
+    let mut doc = open(data, password)?;
+    let before = traits(&doc);
+    if before.pages == 0 {
+        return Err(Error::PdfDamaged);
+    }
+    Ok(Traits {
+        active: active::remove(&mut doc),
+        ..before
+    })
 }
 
 /// The same document without encryption, for programs that cannot open it otherwise. Never written to disk.
@@ -403,11 +427,18 @@ pub(crate) fn unprotected(data: &[u8], password: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Returns the whole new file. A password stays in place, with AES-256 whatever was used before.
+/// Returns the whole new file. A password stays in place, with AES-256 whatever was used before. Scripts, programs and
+/// attached files of the old one are left out.
 pub fn append(data: &[u8], password: Option<&str>, pages: Vec<PdfPage>, at_start: bool) -> Result<Vec<u8>> {
     let mut doc = open(data, password)?;
     let before = traits(&doc);
     if before.pages == 0 {
+        return Err(Error::PdfDamaged);
+    }
+    active::remove(&mut doc);
+    // New objects are counted on from the highest number, and the library panics at the end of the range
+    doc.max_id = doc.objects.keys().next_back().map_or(0, |id| id.0);
+    if doc.max_id > u32::MAX / 2 {
         return Err(Error::PdfDamaged);
     }
     let added = pages.len();

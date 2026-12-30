@@ -236,11 +236,13 @@ name = "document"
 version = "1.0.0"
 dependencies = [
  "image",
+ "jpeg-encoder",
  "lopdf",
  "serde",
  "serde_json",
  "windows",
  "windows-sys 0.61.2",
+ "zune-jpeg",
 ]
 
 [[package]]

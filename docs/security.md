@@ -27,7 +27,9 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 
 - Every reply has a size limit and a total deadline. Sending a print job is limited by silence instead, because the printer takes the data only as fast as it prints. Image dimensions are checked before decoding.
 - XML is read without external entities and with limited depth. Redirects are not followed.
-- All parsers are fuzzed, see [`examples/fuzz.rs`](../crates/printer/examples/fuzz.rs).
+- Everything that reads replies of the printer is fuzzed, see [`examples/fuzz.rs`](../crates/printer/examples/fuzz.rs). The same is done with PDFs and pictures, see [`examples/parsers.rs`](../crates/document/examples/parsers.rs). Drawing PDFs is up to Windows and not part of this.
+- A small PDF can unpack to more than any PC holds. A second process of Me.Scan therefore reads a PDF before pages are added to it, or before it is printed with a password. Windows limits its memory to 512 MB and five times the size of the file, and it gets a minute at most. Only what it survives is read by the app itself.
+- Pictures with more than 150 million pixels are refused before they are decoded.
 
 ## Documents
 
@@ -35,7 +37,9 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 - A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact. PDFs with restrictions or a second password are not merged, because the copy would lose them.
 - Recovery or migration of legacy masks requires explicit review before printing or exporting.
 
-- Redacting overwrites the pixels. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear.
+- Redacting overwrites the pixels of the scan before anything is calculated from them. A JPEG spreads traces of hidden text over the blocks around it, so blocks that touch a black area get the colour of the paper. In colour scans the rim is up to 8 pixels wide, and the colours around it are evened out a little further. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear. The size and place of a black area remain visible and can hint at what was there.
+- Adding pages to a PDF removes scripts, actions that start programs or open files, attached files and everything that no page refers to. Ordinary web links and links inside the document stay. Me.Scan says so before.
+- Exported JPEGs, and PDFs in the best quality, contain the picture as the printer sent it, but no comments, properties or other data around it.
 - Password protection uses AES-256 only. Passwords are neither stored nor logged.
 - Logs and notifications contain no document names, text or passwords.
 
