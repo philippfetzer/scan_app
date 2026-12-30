@@ -57,10 +57,11 @@ The first releases are not signed with a Windows certificate, so Windows SmartSc
 
 **Protection**
 
-- `update.json` lists version, platform, size and SHA-256 of every file and is signed with an Ed25519 key. The public key is built into the app, together with a spare one.
+- `update.json` lists version, day of the release, platform, size and SHA-256 of every file and is signed with an Ed25519 key. The public key is built into the app, together with a spare one.
 - The private keys are **not** stored on GitHub. A stolen GitHub account is not enough to ship a false update.
-- The app installs only if signature, size and checksum match and the version is newer. The file is checked right before it starts, in a place other accounts cannot change.
+- The app installs only if signature, size and checksum match and the version is newer. The file is checked and locked right before it starts, in a place other accounts cannot change. The app starts exactly this file, even if somebody redirects the folder in the meantime.
 - The app remembers the highest version it has seen. An older list, even with a valid signature, is reported as a failed check and not as "up to date". The installer refuses to replace a newer version during an update.
+- A list has no end date, because then a year without a release would look like an attack. So whoever controls the GitHub account can hide a release from apps that have not seen it. The settings therefore show the day of the latest known release, and say so if no search has worked for 30 days.
 - This does not protect the first download. Whoever controls the GitHub account can offer another file there, together with matching checksums.
 - Connections to the internet use the normal certificate check of Windows, not the copy in `vendor/schannel`.
 

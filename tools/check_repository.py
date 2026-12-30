@@ -20,6 +20,8 @@ RULES = {
     "Epson host name": re.compile(rb"\bEPSON(?!000000)[0-9A-F]{6}\b"),
 }
 PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+# Our own signing keys: a backup, or a key file encrypted by Windows
+SIGNING_KEY = re.compile(rb"\A\s*mescan-key-backup \d|\x01\0\0\0\xd0\x8c\x9d\xdf\x01\x15\xd1\x11")
 IP = re.compile(rb"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]*\d)")
 UMLAUT = re.compile("[\u00e4\u00f6\u00fc\u00df\u00c4\u00d6\u00dc]")
 
@@ -35,6 +37,8 @@ def harmless(text: bytes) -> bool:
 def problems(path: str, data: bytes):
     if len(data) > MAX_SIZE:
         yield 0, f"larger than {MAX_SIZE // 1024} KB"
+    if SIGNING_KEY.search(data):
+        yield 0, "signing key"
     vendored = path.startswith("vendor/")
     binary = b"\0" in data[:8192]
     for number, line in enumerate(data.split(b"\n"), 1):

@@ -209,16 +209,21 @@ impl Main {
                 .on_click(k.callback(move |()| m()))
         };
         let Some(new) = &self.offer else {
-            let text = match self.update {
-                Search::Installing => t("update-installing"),
-                Search::Checking => t("checking"),
-                Search::Latest => t("update-latest"),
-                _ => t("update-text"),
+            let state = updates::State::load();
+            let text = match (self.update, state.silent_since(document::session::now())) {
+                (Search::Installing, _) => t("update-installing").to_owned(),
+                (Search::Checking, _) => t("checking").to_owned(),
+                (Search::Latest, _) if state.released > 0 => {
+                    tf("update-latest-from", &[("date", &crate::format::date(state.released))])
+                }
+                (Search::Latest, _) => t("update-latest").to_owned(),
+                (_, Some(ms)) => tf("update-silent", &[("date", &crate::format::date(ms))]),
+                _ => t("update-text").to_owned(),
             };
             return line(
                 "\u{e777}",
                 &version,
-                text,
+                &text,
                 button(t("update-check"), || Msg::CheckUpdate),
             );
         };

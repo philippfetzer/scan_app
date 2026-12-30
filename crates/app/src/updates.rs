@@ -15,6 +15,10 @@ pub struct State {
     pub version: String,
     /// Highest version whose signature was right. Releases only ever go up.
     highest: String,
+    /// Day on which that version was released, 0 if it does not say so
+    pub released: i64,
+    /// Last time a list was accepted
+    seen: i64,
     /// Version the user does not want
     pub skipped: String,
     /// Version the tray has already announced
@@ -57,9 +61,16 @@ impl State {
             return Err(Error::Untrusted);
         }
         self.highest.clone_from(&m.version);
+        self.released = m.released;
+        self.seen = document::session::now();
         let found = Some(m).filter(|m| is_newer(&m.version, CURRENT));
         self.version = found.as_ref().map(|m| m.version.clone()).unwrap_or_default();
         Ok(found)
+    }
+
+    /// Last time the search worked, if that was weeks ago. Somebody may be holding back new releases.
+    pub fn silent_since(&self, now: i64) -> Option<i64> {
+        (self.seen > 0 && now - self.seen > 30 * DAY).then_some(self.seen)
     }
 
     fn due(&self, now: i64) -> bool {
@@ -84,9 +95,16 @@ pub fn check() -> Result<Option<String>, Error> {
     latest(&Source::default()).map(|m| m.map(|m| m.version))
 }
 
+/// Printed instead of a version if the list failed the security check
+pub const UNTRUSTED: &str = "untrusted";
+
 /// For the tray: runs in a process of its own, so that the tray stays small. Prints a version to announce.
 pub fn run_quietly() -> i32 {
-    if check().is_ok() {
+    let r = check();
+    if r == Err(Error::Untrusted) {
+        println!("{UNTRUSTED}");
+    }
+    if r.is_ok() {
         let mut s = State::load();
         if let Some(v) = s.offer().map(str::to_owned)
             && s.announced != v
@@ -167,11 +185,15 @@ mod tests {
     fn an_older_release_is_not_the_latest_one() {
         let release = |version: &str| Manifest {
             version: version.into(),
+            released: 7,
             files: Default::default(),
         };
         // The state of 1.0.0 knows no highest version
         let mut s: State = serde_json::from_str(r#"{"checked":1,"version":""}"#).unwrap();
         assert_eq!(s.accept(release(CURRENT)), Ok(None));
+        assert_eq!((s.released, s.silent_since(s.seen + 30 * DAY)), (7, None));
+        assert_eq!(s.silent_since(s.seen + 31 * DAY), Some(s.seen));
+        assert_eq!(State::default().silent_since(31 * DAY), None);
         assert_eq!(s.accept(release("999.1.0")), Ok(Some(release("999.1.0"))));
         for old in ["999.0.9", CURRENT, "0.9.0"] {
             assert_eq!(s.accept(release(old)), Err(Error::Untrusted), "{old}");

@@ -222,11 +222,33 @@ fn ask(question: &str) -> String {
     line.trim_end_matches(['\r', '\n']).to_owned()
 }
 
+/// Latest release according to the tags of the repository
+fn last_release() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["tag", "--list", "v*"])
+        .output()
+        .ok()?;
+    let tags = String::from_utf8(out.stdout).ok()?;
+    let versions = tags.lines().filter_map(|t| t.strip_prefix('v'));
+    versions
+        .fold(None, |best: Option<&str>, v| {
+            best.filter(|b| !update::is_newer(v, b)).or(Some(v))
+        })
+        .map(str::to_owned)
+}
+
 fn sign(file: &Path, list: &str) {
     let json = std::fs::read(list).unwrap();
     let signature = hex(&SigningKey::from_bytes(&load(file)).sign(&json).to_bytes());
     let m = update::verify(&json, &signature, &update::KEYS).expect("the app does not know this key");
     assert_eq!(m.files.len(), 2);
+    let last = last_release().expect("git does not show the last release, start this in the repository");
+    assert!(
+        update::is_newer(&m.version, &last),
+        "{} is not newer than {last}",
+        m.version
+    );
+    assert!(m.released > 0, "the day of the release is missing");
     for f in m.files.values() {
         let d = std::fs::read(Path::new(list).with_file_name(&f.name)).unwrap();
         assert!(
@@ -236,7 +258,10 @@ fn sign(file: &Path, list: &str) {
         );
     }
     std::fs::write(format!("{list}.sig"), signature).unwrap();
-    println!("signed {}", m.version);
+    println!("signed {}, the release after {last}", m.version);
+    for f in m.files.values() {
+        println!("{}  {}", f.sha256, f.name);
+    }
 }
 
 fn main() {

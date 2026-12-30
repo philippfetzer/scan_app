@@ -22,6 +22,10 @@ try {
     }
     & cargo run --locked --release -p setup --example pack -- runtime $folders[0] $folders[1]
     if ($LASTEXITCODE) { throw 'Writing the list failed.' }
+    # Everything else has no signature of its own, so it has to be compared by hand
+    $others = Select-String -Path 'crates/setup/runtime.txt' -Pattern '\S+$' | ForEach-Object { $_.Matches.Value } |
+        Where-Object { $_ -notlike '*.dll' } | Sort-Object -Unique
+    Write-Output "Not signed, compare these with a second download from another network: $($others -join ', ')"
     Write-Output "$($libraries.Count) libraries are signed by Microsoft. Now read the changes: git diff crates/setup/runtime.txt"
 } finally {
     Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue

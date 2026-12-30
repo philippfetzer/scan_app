@@ -24,6 +24,14 @@ pub fn date_time(ms: i64, zone: Option<i32>) -> String {
     format!("{} {}", text(&d, nd), text(&t, nt))
 }
 
+/// Only the day, on this PC
+pub fn date(ms: i64) -> String {
+    let (s, mut d, none) = (local(ms), [0u16; 128], std::ptr::null());
+    // SAFETY: the buffer is as long as stated, null selects the user's region.
+    let n = unsafe { GetDateFormatEx(none, DATE_SHORTDATE, &raw const s, none, d.as_mut_ptr(), 128, none) };
+    text(&d, n)
+}
+
 /// Always 2026-12-29 14.05.33, sortable and valid everywhere
 pub fn file_stamp(ms: i64, zone: Option<i32>) -> String {
     let [y, m, d, h, mi, s] = document::pdf::local_time(ms, zone.unwrap_or_else(|| offset(ms)));

@@ -24,6 +24,7 @@ fn release(version: &str, setup: &[u8]) -> Manifest {
     };
     Manifest {
         version: version.into(),
+        released: 1_798_628_400_000,
         files: ["x64", "arm64"].map(|p| (p.to_owned(), file(p))).into(),
     }
 }
@@ -83,6 +84,38 @@ fn a_new_release_is_found_and_downloaded() {
     assert!(std::fs::remove_file(&ready.path).is_err());
     drop(ready);
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_link_that_is_turned_does_not_lead_to_another_file() {
+    let (signer, public) = key(7);
+    let setup = vec![42; 5000];
+    let source = Source::new(&server(&release("1.2.0", &setup), &signer, &setup), &[&public]);
+    let base = folder("link");
+    let (real, other, link) = (base.join("real"), base.join("other"), base.join("link"));
+    let turn = |to: &PathBuf| {
+        let _ = std::fs::remove_dir(&link);
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, to])
+            .output();
+        assert!(made.unwrap().status.success());
+    };
+    for f in [&real, &other] {
+        std::fs::create_dir_all(f.join("update")).unwrap();
+    }
+    turn(&real);
+    let found = source.check("1.0.0").unwrap().unwrap();
+    let ready = source.download(&found, &link.join("update")).unwrap();
+    let name = ready.path.file_name().unwrap();
+    std::fs::write(other.join("update").join(name), b"evil").unwrap();
+    turn(&other);
+    assert_eq!(std::fs::read(link.join("update").join(name)).unwrap(), b"evil");
+    assert_eq!(std::fs::read(&ready.path).unwrap(), setup);
+    assert!(std::fs::rename(&real, base.join("away")).is_err());
+    drop(ready);
+    std::fs::remove_dir(&link).unwrap();
+    std::fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

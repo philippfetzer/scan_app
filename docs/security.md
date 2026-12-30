@@ -37,7 +37,7 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 ## Installing and updates
 
 - The list of files of a release is signed with an Ed25519 key that is not stored on GitHub. The app knows the public key and a spare one, and installs nothing without a valid signature, size and checksum. See [releasing](releasing.md#updates).
-- An older list with a valid signature is refused as well, so nobody can hide a newer release by presenting an old one. The first download is only as safe as the GitHub account.
+- An older list with a valid signature is refused as soon as the app has seen a newer one. Apps that have not seen it can be kept in the dark by whoever controls the GitHub account. That is why the settings show the day of the latest known release and whether the search still works. The first download is only as safe as the GitHub account.
 - The installer asks for administrator rights once. It loads libraries only from the Windows folder, never from the download folder, and does not trust environment variables for any path.
 - It checks its whole content before it changes anything. The previous version stays until the new one is complete, and it comes back if a step fails.
 - The app is asked to close and never killed. If it is still scanning, or open for another signed-in user, nothing is installed.
@@ -52,7 +52,9 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 
 ## Limits
 
-- Malicious software that already runs under your Windows account can read everything the app can read.
+- Malicious software that already runs under your Windows account can read everything the app can read. It can also control the app, for example open its pages or keep it from starting, and show its own request for administrator rights.
+- The installed program and the installer have no Windows certificate yet, so Windows does not name a publisher.
+- The x64 version does not use the shadow stack of newer processors (CET), because that cannot be tested on the maintainer's ARM64 PC. Control Flow Guard is on.
 - If your PC is stolen, only Windows device encryption protects the stored pages.
 - The panel button and the nozzle check rely on undocumented behaviour and can stop working after a firmware update.
 

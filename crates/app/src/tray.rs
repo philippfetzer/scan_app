@@ -353,12 +353,12 @@ impl Keeper {
                 && updates::is_due()
                 && let Some(version) = shell::run_task(&["--check-update"]).filter(|v| !v.is_empty())
             {
-                notify(
-                    self.window,
-                    &tf("update-available", &[("version", &version)]),
-                    t("update-text"),
-                    "settings",
-                );
+                let (title, text) = if version == updates::UNTRUSTED {
+                    (t("updates").to_owned(), t("update-untrusted"))
+                } else {
+                    (tf("update-available", &[("version", &version)]), t("update-text"))
+                };
+                notify(self.window, &title, text, "settings");
             }
             if Instant::now() >= look {
                 look = Instant::now() + POLL;
