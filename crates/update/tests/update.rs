@@ -142,6 +142,37 @@ fn no_release_and_no_network() {
     );
 }
 
+/// The list of 1.0.0 as it was published. Later lists need the same form, because the apps out there read them.
+#[test]
+fn the_first_release_is_accepted_with_the_real_key() {
+    let json = r#"{
+ "version": "1.0.0",
+ "files": {
+  "x64": {
+   "name": "MeScan-1.0.0-x64-setup.exe",
+   "size": 15032320,
+   "sha256": "d85962d59856f04f56e885bef8db617e7407da0ef666d3268c3bb53f4155cf10"
+  },
+  "arm64": {
+   "name": "MeScan-1.0.0-arm64-setup.exe",
+   "size": 15534080,
+   "sha256": "373215319ea9df0f3b10830ff2eacc9e9e8fec9f73f51e84cd1ad7da1124f13f"
+  }
+ }
+}"#;
+    let signature = concat!(
+        "f2291ec4a78c5ac1fab40db86b0857552c65c71d866a9a8f181e7987e6f223b8",
+        "88e6e38aee8ecc8fe6a9633e05d0e0cc9c1f24be20a93f97f34c41dab4973a00"
+    );
+    let m = verify(json.as_bytes(), signature, &update::KEYS).unwrap();
+    assert!(m.version == "1.0.0" && m.files.len() == 2);
+    let changed = json.replace("1.0.0", "1.0.1");
+    assert_eq!(
+        verify(changed.as_bytes(), signature, &update::KEYS),
+        Err(Error::Untrusted)
+    );
+}
+
 #[test]
 fn versions_are_compared_as_numbers() {
     assert!(is_newer("1.10.0", "1.9.9"));

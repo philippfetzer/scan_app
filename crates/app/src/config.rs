@@ -118,10 +118,12 @@ fn values(bytes: &[u8]) -> Option<serde_json::Map<String, Value>> {
     };
     object(bytes).or_else(|| {
         let commas = bytes.iter().enumerate().rev().filter(|(_, b)| **b == b',');
-        commas.map(|(n, _)| bytes.get(..n).unwrap_or_default()).find_map(|head| {
-            // The end may be missing inside of the printer
-            object(&[head, b"}"].concat()).or_else(|| object(&[head, b"}}"].concat()))
-        })
+        commas
+            .map(|(n, _)| bytes.get(..n).unwrap_or_default())
+            .find_map(|head| {
+                // The end may be missing inside of the printer
+                object(&[head, b"}"].concat()).or_else(|| object(&[head, b"}}"].concat()))
+            })
     })
 }
 

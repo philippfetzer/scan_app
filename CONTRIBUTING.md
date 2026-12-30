@@ -43,7 +43,7 @@ cargo test --profile checked
 python tools/check_repository.py
 ```
 
-If dependencies changed, also run `cargo deny check` ([cargo-deny](https://github.com/EmbarkStudios/cargo-deny)). `tools\check.ps1` runs everything for x64 and ARM64. The project does not use GitHub Actions: checks, builds and releases always run locally, so please say in the pull request what you ran.
+If dependencies changed, also run `cargo deny check` ([cargo-deny](https://github.com/EmbarkStudios/cargo-deny)). `tools\check.ps1` runs everything for x64 and ARM64. The project does not use GitHub Actions: checks, builds and releases always run locally, so please say in the pull request what you ran. A change to `windows-reactor` can bring new runtime files, see [Releasing](docs/releasing.md#what-goes-into-an-installer).
 
 - New behaviour comes with tests, including the ways it can fail.
 - User-visible changes get a line under "Unreleased" in the [changelog](CHANGELOG.md).
