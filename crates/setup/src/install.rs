@@ -143,10 +143,12 @@ fn free(folder: &Path, name: &Path) -> PathBuf {
 }
 
 /// Repairs what a power failure left behind, and returns whether a version is installed.
-fn tidy(target: &Path) -> Result<bool> {
+fn tidy(target: &Path, patience: Duration) -> Result<bool> {
     let (stage, old) = (beside(target, "new"), beside(target, "old"));
     let mut found = look(target)?;
     if found == Found::Rest {
+        // The remover may still show its last window
+        system::close(target, patience)?;
         clear(target, None, None)?;
         found = Found::Nothing;
     }
@@ -166,7 +168,7 @@ fn tidy(target: &Path) -> Result<bool> {
 ///
 /// `ErrorKind::ResourceBusy` means the app is still working, `WouldBlock` that it runs for another user.
 pub fn install(target: &Path, files: &[(String, Vec<u8>)], patience: Duration) -> Result<()> {
-    let update = tidy(target)?;
+    let update = tidy(target, patience)?;
     let (stage, old) = (beside(target, "new"), beside(target, "old"));
     let list: String = files.iter().map(|f| format!("{}\n", f.0)).collect();
     let r = (|| {
