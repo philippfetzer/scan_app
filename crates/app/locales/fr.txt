@@ -139,6 +139,7 @@ print-best-text = Plus lent, consomme plus d’encre
 print-done = Imprimé.
 print-cancelled = L’impression a été annulée.
 print-failed = L’imprimante n’a pas pu terminer la tâche.
+print-partly = Exemplaires imprimés : {n} sur {total}. {reason}
 print-too-long = Il est possible d’imprimer au plus {n} pages à la fois.
 print-preparing = Préparation …
 print-waiting = L’imprimante se prépare …

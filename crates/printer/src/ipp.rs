@@ -20,6 +20,7 @@ pub(crate) mod tag {
     pub const CHARSET: u8 = 0x47;
     pub const LANGUAGE: u8 = 0x48;
     pub const MIME_TYPE: u8 = 0x49;
+    pub const BOOLEAN: u8 = 0x22;
     pub const COLLECTION: u8 = 0x34;
     pub const COLLECTION_END: u8 = 0x37;
 }
@@ -143,7 +144,19 @@ pub(crate) fn request(
     printer: &Printer,
     operation: u16,
     more: &[Field],
+    before: &Deadline,
+    after: &Deadline,
+) -> Result<Reply, Failed> {
+    request_with(printer, operation, more, &[], &|_| Ok(()), before, after)
+}
+
+/// Request with the data of a job, see [`http::send_parts`].
+pub(crate) fn request_with(
+    printer: &Printer,
+    operation: u16,
+    more: &[Field],
     data: &[u8],
+    passed: &dyn Fn(usize) -> Result<()>,
     before: &Deadline,
     after: &Deadline,
 ) -> Result<Reply, Failed> {
@@ -156,7 +169,7 @@ pub(crate) fn request(
         data: &b,
         limit: MAX_REPLY,
     };
-    let r = http::send_parts(printer, &a, data, before, after)?;
+    let r = http::send_parts(printer, &a, data, passed, before, after)?;
     let failed = |error| Failed { error, sent: true };
     if r.head.status != 200 {
         return Err(failed(Error::Rejected(r.head.status)));
@@ -177,7 +190,7 @@ fn attributes(printer: &Printer, fields: &[&str], cancel: &CancelToken) -> Resul
         })
         .collect();
     let deadline = Deadline::new(Duration::from_secs(15), cancel);
-    let r = request(printer, 0x000b, &more, &[], &deadline, &deadline)?;
+    let r = request(printer, 0x000b, &more, &deadline, &deadline)?;
     if r.status >= 0x0100 {
         Err(Error::Rejected(r.status))
     } else {
@@ -212,7 +225,13 @@ pub struct Status {
 }
 
 pub fn status(printer: &Printer, cancel: &CancelToken) -> Result<Status> {
+    Ok(status_and_operations(printer, cancel)?.0)
+}
+
+/// Also returns the numbers of the operations the printer offers.
+pub(crate) fn status_and_operations(printer: &Printer, cancel: &CancelToken) -> Result<(Status, Vec<i32>)> {
     let fields = [
+        "operations-supported",
         "printer-state",
         "printer-state-reasons",
         "printer-is-accepting-jobs",
@@ -220,7 +239,8 @@ pub fn status(printer: &Printer, cancel: &CancelToken) -> Result<Status> {
         "marker-levels",
         "media-ready",
     ];
-    interpret_status(&attributes(printer, &fields, cancel)?)
+    let r = attributes(printer, &fields, cancel)?;
+    Ok((interpret_status(&r)?, r.integers("operations-supported")))
 }
 
 pub fn interpret_status(r: &Reply) -> Result<Status> {
@@ -292,14 +312,15 @@ pub fn job_state(printer: &Printer, number: i32, cancel: &CancelToken) -> Result
         (tag::NAME, "requesting-user-name", b"me-scan"),
     ];
     let deadline = Deadline::new(Duration::from_secs(15), cancel);
-    let r = request(printer, 0x0009, &more, &[], &deadline, &deadline)?;
+    let r = request(printer, 0x0009, &more, &deadline, &deadline)?;
     if r.status >= 0x0100 {
         return Err(Error::Rejected(r.status));
     }
     Ok(match r.integer("job-state") {
-        Some(3) => JobState::Waiting,
+        // 4 is "held": this is how a printer may report a job that is still being sent
+        Some(3 | 4) => JobState::Waiting,
         Some(5) => JobState::Running,
-        Some(4 | 6) => JobState::Stopped,
+        Some(6) => JobState::Stopped,
         Some(7) => JobState::Cancelled,
         Some(8) => JobState::Failed,
         Some(9) => JobState::Done,

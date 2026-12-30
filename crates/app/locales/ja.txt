@@ -139,6 +139,7 @@ print-best-text = 時間がかかり、インクを多く使います
 print-done = 印刷しました。
 print-cancelled = 印刷をキャンセルしました。
 print-failed = プリンターがジョブを完了できませんでした。
+print-partly = {total} 部中 {n} 部を印刷しました。{reason}
 print-too-long = 一度に印刷できるのは最大 {n} ページです。
 print-preparing = 準備中…
 print-waiting = プリンターが準備中です…

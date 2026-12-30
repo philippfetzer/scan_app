@@ -139,6 +139,7 @@ print-best-text = Langsamer, braucht mehr Tinte
 print-done = Gedruckt.
 print-cancelled = Der Druck wurde abgebrochen.
 print-failed = Der Drucker konnte den Auftrag nicht abschließen.
+print-partly = Gedruckte Exemplare: {n} von {total}. {reason}
 print-too-long = Es lassen sich höchstens {n} Seiten auf einmal drucken.
 print-preparing = Wird vorbereitet …
 print-waiting = Der Drucker macht sich bereit …

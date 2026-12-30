@@ -139,6 +139,7 @@ print-best-text = 더 느리고 잉크를 더 많이 사용합니다
 print-done = 인쇄했습니다.
 print-cancelled = 인쇄를 취소했습니다.
 print-failed = 프린터가 작업을 완료하지 못했습니다.
+print-partly = {total}부 중 {n}부를 인쇄했습니다. {reason}
 print-too-long = 한 번에 최대 {n}페이지까지 인쇄할 수 있습니다.
 print-preparing = 준비 중…
 print-waiting = 프린터가 준비 중입니다…

@@ -139,6 +139,7 @@ print-best-text = धीमा, अधिक स्याही लगती ह
 print-done = प्रिंट हो गया।
 print-cancelled = प्रिंट रद्द किया गया।
 print-failed = प्रिंटर काम पूरा नहीं कर सका।
+print-partly = {total} में से {n} प्रतियाँ प्रिंट हुईं। {reason}
 print-too-long = एक बार में अधिकतम {n} पृष्ठ प्रिंट हो सकते हैं।
 print-preparing = तैयारी हो रही है …
 print-waiting = प्रिंटर तैयार हो रहा है …

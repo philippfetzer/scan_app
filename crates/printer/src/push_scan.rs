@@ -80,7 +80,8 @@ impl Drop for Permit {
     }
 }
 
-/// Runs until it is dropped. Listens only on the adapter in the printer's own network, never on a VPN.
+/// Runs until it is dropped. Listens only on the adapter in the printer's own network, never on one that Windows
+/// reports as a VPN.
 ///
 /// The app starts it only after the printer has proven itself at this address with its certificate.
 /// Otherwise it might listen in a foreign network that uses the same addresses.

@@ -27,6 +27,17 @@ After power-on it takes about a minute until the printer answers again. For a wh
 - **Missing paper is not an error state.** The printer stays `idle` and accepts jobs. Only the reason `media-empty-report` appears and `media-ready` is missing.
 - After a nozzle check the panel may still be busy although the printer reports `idle`.
 
+## Printing over IPP
+
+The printer offers `Print-Job`, `Create-Job`, `Send-Document`, `Cancel-Job` and `Get-Job-Attributes`. It takes one document per job, ignores `copies` and drops a job that waits for its document for more than 120 seconds.
+
+1. `Create-Job` returns the job number. Nothing is printed yet.
+2. `Send-Document` with `last-document` sends the pages as PWG raster. The printer takes large jobs only as fast as it prints.
+3. `Get-Job-Attributes` on a second connection returns the state, already while the pages are being sent. `Cancel-Job` ends the job at any time.
+
+- `Print-Job` is only used if the printer does not offer `Create-Job` or clearly refuses it. After an unclear answer nothing else is tried. If a connection breaks while the pages are being sent, the job is cancelled and not sent again.
+- `Create-Job` with `Send-Document` was only tested against the simulator so far, `Print-Job` was tested on the real device.
+
 ## Scanning over eSCL
 
 1. `POST /eSCL/ScanJobs` creates a job. The `Location` header contains its address.

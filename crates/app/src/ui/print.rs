@@ -1,10 +1,7 @@
 //! Printing files and sessions, copying documents and cards.
 use super::{editor::PageSet, *};
 use document::{imaging, rendering};
-use printer::{
-    ipp,
-    printing::{self, Paper, PrintSettings, Raster},
-};
+use printer::printing::{self, Paper, PrintSettings, Raster};
 
 #[derive(Clone)]
 pub enum Source {
@@ -158,59 +155,59 @@ fn print(
     cancel: &CancelToken,
     tell: impl Fn(JobState),
 ) -> Result<(), String> {
-    for _ in 0..copies {
-        let paired = machine::paired().map_err(|e| i18n::printer_error(&e))?;
+    each_copy(copies, cancel, |follows| {
+        let paired = machine::paired()?;
         if paired.fingerprint != printer.fingerprint || paired.uuid != printer.uuid {
-            return Err(t("error-certificate").into());
+            return Err(printer::Error::UnknownCertificate {
+                found: paired.fingerprint,
+            });
         }
-        let (used, number) = machine::with_device(&printer, cancel, |p| {
-            printing::print(p, r, cancel).map(|id| (p.clone(), id))
-        })
-        .map_err(|e| {
-            config::log(&format!("print: {e}"));
-            if e == printer::Error::ReplyLost {
-                t("print-unknown").to_owned()
-            } else {
-                i18n::printer_error(&e)
-            }
+        let (used, state) = machine::with_device(&printer, cancel, |p| {
+            let mut context = printing::PrintContext {
+                cancel: cancel.clone(),
+                follows,
+                state: &mut |s| tell(s),
+                timeouts: printing::Timeouts::default(),
+            };
+            printing::print(p, r, &mut context).map(|s| (p.clone(), s))
         })?;
         printer = used;
-        let number = number.filter(|id| *id > 0).ok_or(t("print-unknown"))?;
-        let mut lost = 0;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(if printing::cancel_job(&printer, number).is_ok() {
-                    t("print-cancelled")
-                } else {
-                    t("print-unknown")
-                }
-                .into());
-            }
-            match ipp::job_state(&printer, number, cancel) {
-                Ok(JobState::Done) => break,
-                Ok(JobState::Cancelled) => return Err(t("print-cancelled").into()),
-                Ok(JobState::Failed) => return Err(t("print-failed").into()),
-                Ok(JobState::Unknown) => {
-                    lost += 1;
-                    if lost > 5 {
-                        return Err(t("print-unknown").into());
-                    }
-                }
-                Ok(s) => {
-                    lost = 0;
-                    tell(s);
-                }
-                Err(printer::Error::Cancelled) => continue,
-                // The job runs on without us. Never send it again on our own.
-                Err(_) => {
-                    lost += 1;
-                    if lost > 5 {
-                        return Err(t("print-unknown").into());
+        Ok(state)
+    })
+}
+
+/// Calls `one` for every copy, with `true` from the second one on. After a problem nothing more is printed, and the
+/// message says how many copies are done.
+fn each_copy(
+    copies: u32,
+    cancel: &CancelToken,
+    mut one: impl FnMut(bool) -> Result<JobState, printer::Error>,
+) -> Result<(), String> {
+    for done in 0..copies {
+        let problem = if done > 0 && cancel.is_cancelled() {
+            t("print-cancelled").to_owned()
+        } else {
+            match one(done > 0) {
+                Ok(JobState::Done) => continue,
+                Ok(JobState::Cancelled) | Err(printer::Error::Cancelled) => t("print-cancelled").into(),
+                Ok(JobState::Failed) => t("print-failed").into(),
+                Ok(_) => t("print-unknown").into(),
+                Err(e) => {
+                    config::log(&format!("print: {e}"));
+                    if e == printer::Error::ReplyLost {
+                        t("print-unknown").into()
+                    } else {
+                        i18n::printer_error(&e)
                     }
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
-        }
+        };
+        return Err(if done > 0 {
+            let (n, total) = (done.to_string(), copies.to_string());
+            tf("print-partly", &[("n", &n), ("total", &total), ("reason", &problem)])
+        } else {
+            problem
+        });
     }
     Ok(())
 }
@@ -578,5 +575,51 @@ impl Main {
                 )),
         )
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_tells_how_many_copies_are_done() {
+        let cancel = CancelToken::new();
+        let run = |results: &[Result<JobState, printer::Error>]| {
+            let (mut calls, mut left) = (Vec::new(), results.iter().cloned());
+            let r = each_copy(3, &cancel, |follows| {
+                calls.push(follows);
+                left.next().unwrap()
+            });
+            (r, calls)
+        };
+        let done = Ok(JobState::Done);
+        assert_eq!(
+            run(&[done.clone(), done.clone(), done.clone()]),
+            (Ok(()), vec![false, true, true])
+        );
+        let (r, calls) = run(&[done.clone(), done, Err(printer::Error::Busy)]);
+        let text = r.unwrap_err();
+        assert!(
+            text.contains('2') && text.contains('3') && text.contains(t("error-busy")),
+            "{text}"
+        );
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            run(&[Ok(JobState::Failed)]),
+            (Err(t("print-failed").into()), vec![false])
+        );
+        assert_eq!(run(&[Err(printer::Error::ReplyLost)]).0, Err(t("print-unknown").into()));
+        // The last page came out although the user cancelled: the remaining copies must not follow
+        let (r, calls) = {
+            let mut calls = 0;
+            let r = each_copy(3, &cancel, |_| {
+                calls += 1;
+                cancel.cancel();
+                Ok(JobState::Done)
+            });
+            (r, calls)
+        };
+        assert!(r.unwrap_err().contains('1') && calls == 1);
     }
 }
