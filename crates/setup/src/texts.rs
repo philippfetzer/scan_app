@@ -15,7 +15,11 @@ const LANGUAGES: [(&str, &str); 10] = [
     ("zh", include_str!("../locales/zh-CN.txt")),
 ];
 
-pub struct Texts(HashMap<&'static str, &'static str>);
+pub struct Texts {
+    all: HashMap<&'static str, &'static str>,
+    /// Replaces `{name}` in the texts
+    values: Vec<(&'static str, String)>,
+}
 
 impl Texts {
     pub fn load() -> Self {
@@ -30,19 +34,21 @@ impl Texts {
         Self::parse(found.map_or(LANGUAGES[0].1, |l| l.1))
     }
     fn parse(text: &'static str) -> Self {
-        Self(
-            text.lines()
+        Self {
+            all: text
+                .lines()
                 .filter_map(|l| l.split_once('='))
                 .map(|(k, v)| (k.trim(), v.trim()))
                 .collect(),
-        )
+            values: vec![("{version}", env!("CARGO_PKG_VERSION").into())],
+        }
+    }
+    pub fn set(&mut self, name: &'static str, value: String) {
+        self.values.push((name, value));
     }
     pub fn get(&self, key: &str) -> String {
-        self.0
-            .get(key)
-            .copied()
-            .unwrap_or_default()
-            .replace("{version}", env!("CARGO_PKG_VERSION"))
+        let text = self.all.get(key).copied().unwrap_or_default().to_owned();
+        self.values.iter().fold(text, |t, (name, value)| t.replace(name, value))
     }
 }
 
@@ -55,11 +61,13 @@ mod tests {
         let english = Texts::parse(LANGUAGES[0].1);
         for (tag, text) in LANGUAGES {
             let t = Texts::parse(text);
-            assert_eq!(t.0.len(), english.0.len(), "{tag}");
-            for (key, e) in &english.0 {
-                let s = t.0.get(key).unwrap_or(&"");
+            assert_eq!(t.all.len(), english.all.len(), "{tag}");
+            for (key, e) in &english.all {
+                let s = t.all.get(key).unwrap_or(&"");
                 assert!(!s.is_empty(), "{tag}: {key}");
-                assert_eq!(s.contains("{version}"), e.contains("{version}"), "{tag}: {key}");
+                for name in ["{version}", "{installed}", "{folder}"] {
+                    assert_eq!(s.contains(name), e.contains(name), "{tag}: {key}");
+                }
             }
         }
     }
