@@ -79,14 +79,19 @@ impl Main {
         } else {
             s.name.clone()
         };
-        let first = match &s.problem {
+        let mut info = match &s.problem {
             Some(e) => i18n::document_error(e).to_owned(),
-            None => tf("pages", &[("n", &s.pages.to_string())]),
+            None => format!("{} \u{b7} {time}", tf("pages", &[("n", &s.pages.to_string())])),
         };
-        let mut info = format!("{first} \u{b7} {time}");
         if s.exported {
             info = format!("{info} \u{b7} {}", t("saved"));
         }
+        // A reason has to be readable completely
+        let details = if s.problem.is_some() {
+            text(&info)
+        } else {
+            one_line(&info)
+        };
         let picture: View = match self.covers.ready.get(&s.id).and_then(|c| c.1.clone()) {
             Some(i) => Image::new()
                 .source_data(i)
@@ -114,10 +119,10 @@ impl Main {
                         .corner_radius(CornerRadius::new(7.0, 7.0, 0.0, 0.0)),
                     StackPanel::new()
                         .margin(Thickness::new(12.0, 10.0, 44.0, 12.0))
-                        .children((one_line(&name), one_line(&info).font_size(12.0).opacity(0.7))),
+                        .children((one_line(&name), details.font_size(12.0).opacity(0.7))),
                 )),
             );
-        Grid::new().children((
+        Grid::new().vertical_alignment(VerticalAlignment::Top).children((
             open,
             Button::new()
                 .style(ButtonStyle::Subtle)
