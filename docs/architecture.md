@@ -30,7 +30,7 @@ There is one executable with several modes:
 
 | Started with | Task |
 |---|---|
-| nothing | Main window. A second start hands its request to the open window. |
+| nothing | Main window. A second start hands its request to the open window and brings it to the front. |
 | `--tray` | Always running, without any user interface library, so it needs almost no memory. Shows the icon, waits for the panel button and rarely asks for the status. |
 | `--panel` | Small window above the tray icon. Closes when it loses the focus. |
 | `--push` | Scan started at the printer. Ends after one page, so the tray process stays small. |
@@ -38,6 +38,18 @@ There is one executable with several modes:
 | `--firewall` | Sets up the firewall rule. Started with administrator rights, only when the user asks for it. |
 
 Data is stored in `%LOCALAPPDATA%\Me.Scan`. Set `MESCAN_DATA` to use another folder for tests.
+
+### Closing the main window
+
+- While something runs or is not saved yet, the window asks before it closes: wait, cancel or stay open. `ui/closing.rs` needs a small window procedure for that, because `windows-reactor` cannot refuse to close. It only steps in while there is something to lose.
+- The installer asks every open window to close, again and again for 60 seconds. The user sees one question, and the installer gives up by itself if the work is not done by then.
+- Signing out and shutting down are never held up.
+- An update is downloaded first. Then everything is checked again before the installer starts, and from there on no new scan, print or export begins.
+- A frame or black area that was placed but not confirmed is never dropped without asking.
+
+### Settings
+
+`settings.json` is shared by all processes through a lock file and a revision number. After every change `settings.backup.json` gets a copy. A damaged file is kept as `settings.damaged.old.json`. Each usable value is taken over, the others come from the backup, and the app tells the user once. A file that cannot be read is not a damaged one: nothing is written, and the app does not claim that no printer is set up.
 
 ## Finding the object on the glass
 
@@ -100,7 +112,7 @@ Rules of the crate:
 ## Languages, formats and time zones
 
 - English, Simplified Chinese, Japanese, Korean, German, French, Spanish, Brazilian Portuguese, Italian and Hindi. The app follows the Windows display language, falls back to English and can be set to another language.
-- Dates, times and numbers follow the Windows **region**, not the language. Dates in file names are always written as 2026-12-29.
+- Dates, times, numbers and percentages follow the Windows **region**, not the language. Dates in file names are always written as 2026-12-29.
 - New timestamps include their UTC offset. A locked sequence orders new changes. Older records fall back to their previous timestamp until edited.
 - Printer errors are recognised by code, never by text.
 - Every view must cope with text that is 40 percent longer than in English.

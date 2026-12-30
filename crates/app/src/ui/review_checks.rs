@@ -326,3 +326,26 @@ fn nothing_starts_while_the_installer_runs() {
     assert!(m.installing() && m.notice.is_some());
     finish(m, &st);
 }
+
+#[test]
+fn a_new_page_is_corrected_before_the_window_closes() {
+    let (mut m, st) = main_state("examining");
+    m.export = None;
+    let e = m.editor.as_mut().unwrap();
+    let bytes = e.session.original(&e.page().unwrap().id.clone()).unwrap();
+    let target = editor::Target {
+        purpose: Purpose::NewPage,
+        session: Some(e.session.id()),
+        page: None,
+        dpi: 300,
+        wish: crate::correct::Wish {
+            profile: config::Profile::Document,
+            straighten: true,
+            crop: true,
+        },
+    };
+    e.insert_scan(&target, &bytes).unwrap();
+    assert!(e.is_examining());
+    assert!(m.may_close(false) && !m.editor.as_ref().unwrap().is_examining());
+    finish(m, &st);
+}
