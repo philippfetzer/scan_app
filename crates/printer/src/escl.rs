@@ -3,12 +3,12 @@
 //! This crate always delivers JPEG. The app creates PDFs itself from the checked image.
 use crate::{
     CancelToken, Error, Printer, Result, epson,
-    http::{self, Request},
+    http::{self, Failed, Request},
     jpeg,
     net::Deadline,
     xml,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SHORT: Duration = Duration::from_secs(15);
 
@@ -143,6 +143,8 @@ pub struct Timeouts {
     pub busy: Duration,
     /// Deadline for the image. Depends on the resolution if not set.
     pub image: Option<Duration>,
+    /// How long the printer may be unreachable while it scans, for example because Wi-Fi drops out.
+    pub away: Duration,
 }
 
 impl Default for Timeouts {
@@ -150,6 +152,7 @@ impl Default for Timeouts {
         Self {
             busy: Duration::from_secs(60),
             image: None,
+            away: Duration::from_secs(30),
         }
     }
 }
@@ -178,6 +181,14 @@ pub struct Scan {
     pub closed: bool,
 }
 
+/// Scans one page.
+///
+/// `Ok` always means a complete and checked page, even if the caller cancelled at the very end, when the image was
+/// already here. A caller that sees its token cancelled together with `Ok` decides what happens to the page.
+/// [`Error::Cancelled`] means that there is no page.
+///
+/// [`Error::Unreachable`] and [`Error::UnknownCertificate`] mean that no job was created, so the caller may repeat the
+/// scan. After any other error a page may already have been scanned.
 pub fn scan(printer: &Printer, settings: &ScanSettings, ctx: &mut ScanContext) -> Result<Scan> {
     if !settings.area.fits() {
         return Err(Error::System("area is not on the glass".into()));
@@ -203,6 +214,7 @@ pub fn scan(printer: &Printer, settings: &ScanSettings, ctx: &mut ScanContext) -
             ctx.timeouts.image.unwrap_or(settings.resolution.deadline()),
             &ctx.cancel,
         ),
+        ctx.timeouts.away,
     )?;
     let closed = open.close();
     (ctx.phase)(Phase::Checking);
@@ -262,7 +274,13 @@ fn create_job(printer: &Printer, settings: &ScanSettings, ctx: &mut ScanContext)
     }
 }
 
-fn fetch_image(printer: &Printer, settings: &ScanSettings, job: &Job, deadline: &Deadline) -> Result<Vec<u8>> {
+fn fetch_image(
+    printer: &Printer,
+    settings: &ScanSettings,
+    job: &Job,
+    deadline: &Deadline,
+    away: Duration,
+) -> Result<Vec<u8>> {
     let (b, h) = settings.pixel();
     let path = format!("{}/NextDocument", job.path());
     // This scanner never produces a JPEG with more than two bytes per pixel
@@ -274,8 +292,25 @@ fn fetch_image(printer: &Printer, settings: &ScanSettings, job: &Job, deadline: 
         data: &[],
         limit: b * h * 2 + (1 << 20),
     };
+    let mut answered = Instant::now();
     loop {
-        let r = http::send(printer, &a, deadline)?;
+        let r = match http::send(printer, &a, deadline) {
+            // The printer keeps the job, so only this request is repeated. Its errors must not leave this function:
+            // they would tell the caller that there is no job yet.
+            Err(Failed {
+                error: Error::Unreachable | Error::UnknownCertificate { .. },
+                ..
+            }) => {
+                deadline.check()?;
+                if answered.elapsed() >= away {
+                    return Err(Error::ConnectionLost);
+                }
+                deadline.sleep(Duration::from_millis(700))?;
+                continue;
+            }
+            r => r?,
+        };
+        answered = Instant::now();
         match r.head.status {
             200 => return Ok(r.data),
             503 => deadline.sleep(Duration::from_millis(700))?,

@@ -2,7 +2,7 @@
 //!
 //! The recognised text is written invisibly over the page image. It uses an embedded font whose characters are all
 //! empty, so every script works without shipping real fonts.
-use crate::{Error, Result, recognition::Word};
+use crate::{Error, Result, active, guard, recognition::Word};
 use lopdf::{
     Dictionary, Document, EncryptionState, EncryptionVersion, LoadOptions, Object, ObjectId, Permissions, Stream,
     StringFormat, dictionary,
@@ -49,6 +49,8 @@ pub struct Traits {
     pub form: bool,
     pub archive: bool,
     pub protected: bool,
+    /// Contains scripts, programs or attached files, which are not taken over
+    pub active: bool,
 }
 
 /// Year, month, day of a day count since 1970
@@ -93,6 +95,23 @@ fn packed(dict: Dictionary, data: Vec<u8>) -> Stream {
     s
 }
 
+/// Says that every character code is its own UTF-16 unit. Within a range only the last byte may change, and a block holds
+/// at most 100 ranges.
+fn unicode_map() -> String {
+    let mut map = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    for block in (0..=255u8).collect::<Vec<_>>().chunks(100) {
+        let _ = writeln!(map, "{} beginbfrange", block.len());
+        for high in block {
+            let _ = writeln!(map, "<{high:02X}00> <{high:02X}FF> <{high:02X}00>");
+        }
+        map.push_str("endbfrange\n");
+    }
+    map.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    map
+}
+
 fn font(doc: &mut Document) -> ObjectId {
     let file = doc.add_object(packed(dictionary! { "Length1" => FONT.len() as i64 }, FONT.to_vec()));
     let descriptor = doc.add_object(dictionary! {
@@ -110,10 +129,7 @@ fn font(doc: &mut Document) -> ObjectId {
         },
         "FontDescriptor" => descriptor, "DW" => 500, "CIDToGIDMap" => glyphs,
     });
-    let unicode = doc.add_object(packed(
-        Dictionary::new(),
-        b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0000> <FFFF> <0000>\nendbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n".to_vec(),
-    ));
+    let unicode = doc.add_object(packed(Dictionary::new(), unicode_map().into_bytes()));
     doc.add_object(dictionary! {
         "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "MeScanBlank", "Encoding" => "Identity-H",
         "DescendantFonts" => vec![child.into()], "ToUnicode" => unicode,
@@ -310,18 +326,37 @@ pub fn create(pages: Vec<PdfPage>, meta: &Meta) -> Result<Vec<u8>> {
     finish(doc, meta.password, count)
 }
 
-/// Reads a PDF from an unknown source. A crash inside the library only means that the file is damaged.
-fn load(data: &[u8], password: Option<&str>) -> Result<Document> {
+/// Far more than any real list of objects needs. Pictures do not count, they stay packed.
+const MAX_UNPACKED: usize = 32 << 20;
+
+/// Reads a PDF from an unknown source. A panic inside the library only means that the file is damaged. Running out of
+/// memory would end the program, see [`guard`].
+fn read(data: &[u8], password: Option<&str>) -> Result<Document> {
     let options = LoadOptions {
         password: password.map(str::to_owned),
+        max_decompressed_size: Some(MAX_UNPACKED),
         ..LoadOptions::default()
     };
-    let doc = std::panic::catch_unwind(|| Document::load_mem_with_options(data, options))
-        .map_err(|_| Error::PdfDamaged)??;
+    Ok(
+        std::panic::catch_unwind(|| Document::load_mem_with_options(data, options))
+            .map_err(|_| Error::PdfDamaged)??,
+    )
+}
+
+pub(crate) fn load(data: &[u8], password: Option<&str>) -> Result<Document> {
+    let doc = read(data, password)?;
     if doc.is_encrypted() {
         return Err(Error::PasswordNeeded);
     }
     Ok(doc)
+}
+
+/// Everything that [`open`] reads, for [`guard::serve`]
+pub(crate) fn rehearse(data: &[u8], password: Option<&str>) {
+    let _ = read(data, password);
+    if password.is_some() {
+        let _ = read(data, None);
+    }
 }
 
 fn traits(doc: &Document) -> Traits {
@@ -336,7 +371,11 @@ fn traits(doc: &Document) -> Traits {
         .and_then(|c| c.get(b"Metadata").ok())
         .and_then(|m| doc.dereference(m).ok())
         .and_then(|(_, m)| m.as_stream().ok())
-        .map(|m| m.decompressed_content().unwrap_or_else(|_| m.content.clone()));
+        .map(|m| {
+            // Real metadata is small, but a few bytes can unpack to gigabytes
+            m.decompressed_content_with_limit(1 << 20)
+                .unwrap_or_else(|_| m.content.clone())
+        });
     Traits {
         pages: doc.get_pages().len(),
         signed: doc
@@ -346,12 +385,39 @@ fn traits(doc: &Document) -> Traits {
         form: fields,
         archive: metadata.is_some_and(|m| m.windows(6).any(|w| w == b"pdfaid")),
         protected: doc.was_encrypted(),
+        active: false,
     }
 }
 
+/// Opens a PDF that is about to get more pages. The new file has one password for everything. If the old one has
+/// restrictions or a second password that is not known here, it would lose protection and is refused.
+fn open(data: &[u8], password: Option<&str>) -> Result<Document> {
+    guard::probe(data, password)?;
+    let doc = load(data, password)?;
+    let Some(state) = &doc.encryption_state else {
+        return Ok(doc);
+    };
+    // Without a password the entries that check it stay in place
+    let locked = read(data, None)?;
+    let only = |p: &str| locked.authenticate_user_password(p).is_ok() && locked.authenticate_owner_password(p).is_ok();
+    if state.permissions().contains(Permissions::all()) && password.is_some_and(only) {
+        Ok(doc)
+    } else {
+        Err(Error::Restricted)
+    }
+}
+
+/// Looks at a PDF before pages are added to it
 pub fn inspect(data: &[u8], password: Option<&str>) -> Result<Traits> {
-    let t = traits(&load(data, password)?);
-    if t.pages == 0 { Err(Error::PdfDamaged) } else { Ok(t) }
+    let mut doc = open(data, password)?;
+    let before = traits(&doc);
+    if before.pages == 0 {
+        return Err(Error::PdfDamaged);
+    }
+    Ok(Traits {
+        active: active::remove(&mut doc),
+        ..before
+    })
 }
 
 /// The same document without encryption, for programs that cannot open it otherwise. Never written to disk.
@@ -361,11 +427,18 @@ pub(crate) fn unprotected(data: &[u8], password: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Returns the whole new file. A password stays in place, with AES-256 whatever was used before.
+/// Returns the whole new file. A password stays in place, with AES-256 whatever was used before. Scripts, programs and
+/// attached files of the old one are left out.
 pub fn append(data: &[u8], password: Option<&str>, pages: Vec<PdfPage>, at_start: bool) -> Result<Vec<u8>> {
-    let mut doc = load(data, password)?;
+    let mut doc = open(data, password)?;
     let before = traits(&doc);
     if before.pages == 0 {
+        return Err(Error::PdfDamaged);
+    }
+    active::remove(&mut doc);
+    // New objects are counted on from the highest number, and the library panics at the end of the range
+    doc.max_id = doc.objects.keys().next_back().map_or(0, |id| id.0);
+    if doc.max_id > u32::MAX / 2 {
         return Err(Error::PdfDamaged);
     }
     let added = pages.len();

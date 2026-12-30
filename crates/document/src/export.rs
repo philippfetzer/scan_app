@@ -1,7 +1,8 @@
 //! From session pages to files: size, text and name suggestions.
 use crate::{
-    Result,
+    Result, hiding,
     imaging::{self, Mode, Steps},
+    jpeg,
     pdf::{PdfPage, Picture},
     recognition::{self, Word},
 };
@@ -12,7 +13,7 @@ pub enum Quality {
     Small,
     #[default]
     Medium,
-    /// Untouched pages keep the image exactly as the printer sent it
+    /// Untouched pages keep the picture exactly as the printer sent it
     Best,
 }
 
@@ -28,7 +29,9 @@ impl Quality {
 
 /// Page with all steps in full resolution
 pub fn finished(original: &[u8], steps: &Steps) -> Result<RgbImage> {
-    Ok(imaging::render(imaging::decode(original)?, steps, true))
+    let mut i = imaging::decode(original)?;
+    hiding::hide(&mut i, steps, original);
+    Ok(imaging::render(i, steps, true))
 }
 
 fn scaled(i: RgbImage, dpi: u32, target: u32) -> RgbImage {
@@ -50,12 +53,11 @@ pub fn pdf_page(original: &[u8], steps: &Steps, dpi: u32, quality: Quality, lang
         Some(l) => recognition::recognise(&full, l)?,
         None => Vec::new(),
     };
-    if quality == Quality::Best && steps.is_original() && original.starts_with(&[0xff, 0xd8]) {
+    if quality == Quality::Best
+        && let Some((data, grey)) = untouched(original, steps)
+    {
         return Ok(PdfPage {
-            picture: Picture::Jpeg {
-                data: original.to_vec(),
-                grey: channels(original) == Some(1),
-            },
+            picture: Picture::Jpeg { data, grey },
             width: fw,
             height: fh,
             size,
@@ -110,22 +112,17 @@ pub fn pdf_page(original: &[u8], steps: &Steps, dpi: u32, quality: Quality, lang
     })
 }
 
-/// Number of colour channels according to the JPEG header
-fn channels(d: &[u8]) -> Option<u8> {
-    let mut i = 2;
-    loop {
-        let [m, a, b] = [*d.get(i + 1)?, *d.get(i + 2)?, *d.get(i + 3)?];
-        if (0xc0..=0xc2).contains(&m) {
-            return d.get(i + 9).copied();
-        }
-        i += 2 + (usize::from(a) << 8 | usize::from(b));
-    }
+/// The scan as it is, without what does not belong to the picture, and whether it is grey. `None` if the page was edited
+/// or the file is not an ordinary JPEG.
+fn untouched(original: &[u8], steps: &Steps) -> Option<(Vec<u8>, bool)> {
+    let channels = jpeg::sampling(original).filter(|_| steps.is_original())?.len();
+    matches!(channels, 1 | 3).then_some((jpeg::plain(original)?, channels == 1))
 }
 
-/// Page as an image file
-pub fn picture(original: &[u8], steps: &Steps, png: bool) -> Result<Vec<u8>> {
-    if !png && steps.is_original() && original.starts_with(&[0xff, 0xd8]) {
-        return Ok(original.to_vec());
+/// Page as an image file. A JPEG knows its size on paper.
+pub fn picture(original: &[u8], steps: &Steps, dpi: u32, png: bool) -> Result<Vec<u8>> {
+    if !png && let Some((data, _)) = untouched(original, steps) {
+        return Ok(imaging::with_resolution(data, dpi));
     }
     let i = DynamicImage::ImageRgb8(finished(original, steps)?);
     if png {
@@ -133,7 +130,7 @@ pub fn picture(original: &[u8], steps: &Steps, png: bool) -> Result<Vec<u8>> {
         i.write_to(&mut out, image::ImageFormat::Png)?;
         Ok(out.into_inner())
     } else {
-        imaging::encode_jpeg(&i, 92)
+        Ok(imaging::with_resolution(imaging::encode_jpeg(&i, 92)?, dpi))
     }
 }
 

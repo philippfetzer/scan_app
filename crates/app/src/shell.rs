@@ -18,10 +18,18 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{Registry::*, Threading::*},
+    System::{Registry::*, SystemInformation::GetSystemDirectoryW, Threading::*},
     UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
-    UI::WindowsAndMessaging::SW_SHOWNORMAL,
+    UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
 };
+
+/// Ends the program at once. A normal end lets Windows unload its libraries first, and its part for drawing PDF pages often
+/// crashes then. Everything we have is on the disk already.
+pub fn leave(code: i32) -> ! {
+    // SAFETY: ends this process only.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::exit(code)
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const PUSH_PORT: u16 = printer::push_scan::PORT;
@@ -108,7 +116,7 @@ pub fn open(path: &Path) {
 
 pub fn show_in_folder(path: &Path) {
     // File names never contain quotes on Windows
-    let _ = Command::new("explorer.exe")
+    let _ = Command::new(system_folder().with_file_name("explorer.exe"))
         .raw_arg(format!("/select,\"{}\"", path.display()))
         .spawn();
 }
@@ -144,12 +152,14 @@ pub fn is_running(id: u32) -> bool {
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Me.Scan";
+/// What the user has set for the same entry in Task Manager or in the Windows settings
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 pub fn autostart() -> bool {
-    let mut size = 0u32;
-    // SAFETY: only asks whether the value exists.
+    let (mut size, mut choice, mut length) = (0u32, [0u8; 12], 12u32);
+    // SAFETY: only asks whether the first value exists. The buffer for the second is as long as stated.
     unsafe {
-        RegGetValueW(
+        let there = RegGetValueW(
             HKEY_CURRENT_USER,
             wide(RUN_KEY).as_ptr(),
             wide(RUN_NAME).as_ptr(),
@@ -157,8 +167,23 @@ pub fn autostart() -> bool {
             null_mut(),
             null_mut(),
             &raw mut size,
-        ) == ERROR_SUCCESS
+        ) == ERROR_SUCCESS;
+        let chosen = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(APPROVED_KEY).as_ptr(),
+            wide(RUN_NAME).as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            choice.as_mut_ptr().cast(),
+            &raw mut length,
+        ) == ERROR_SUCCESS;
+        there && !(chosen && switched_off(choice))
     }
+}
+
+/// Windows writes an odd number at the start for entries that the user has switched off.
+fn switched_off(choice: [u8; 12]) -> bool {
+    choice[0] & 1 == 1
 }
 
 pub fn set_autostart(on: bool) {
@@ -167,6 +192,8 @@ pub fn set_autostart(on: bool) {
     // SAFETY: all texts end with a zero, the length includes it.
     unsafe {
         if on {
+            // Otherwise an entry that was switched off in Task Manager would stay off
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(APPROVED_KEY).as_ptr(), wide(RUN_NAME).as_ptr());
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 wide(RUN_KEY).as_ptr(),
@@ -198,11 +225,19 @@ fn elevated(program: &Path, args: &str) -> Option<HANDLE> {
     (ok != 0 && !info.hProcess.is_null()).then_some(info.hProcess)
 }
 
+/// Waits for the end of the program. `false` if the user declines or the program fails.
 pub fn run_as_administrator(program: &Path, args: &str) -> bool {
-    elevated(program, args)
-        // SAFETY: closed exactly once.
-        .map(|h| unsafe { CloseHandle(h) })
-        .is_some()
+    let Some(h) = elevated(program, args) else {
+        return false;
+    };
+    let mut code = 1;
+    // SAFETY: the handle is closed once.
+    unsafe {
+        WaitForSingleObject(h, INFINITE);
+        GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+    }
+    code == 0
 }
 
 /// Asks for administrator rights and sets up the firewall rule. Returns whether the rule is in place.
@@ -262,8 +297,12 @@ exit 10
 pub fn configure_firewall(enable: bool) -> i32 {
     let Ok(exe) = std::env::current_exe() else { return 1 };
     let netsh = |args: &str| {
-        Command::new(system_folder().join("netsh.exe"))
+        let folder = system_folder();
+        Command::new(folder.join("netsh.exe"))
             .raw_arg(format!("advfirewall firewall {args}"))
+            .env("PATH", &folder)
+            .env("SystemRoot", folder.parent().unwrap_or(&folder))
+            .current_dir(&folder)
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .is_ok_and(|s| s.success())
@@ -285,10 +324,15 @@ pub fn configure_firewall(enable: bool) -> i32 {
     i32::from(!ok)
 }
 
+/// Asked from Windows. Environment variables can be changed without administrator rights.
 fn system_folder() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
-        .join("System32")
+    let mut b = [0u16; 260];
+    // SAFETY: the length belongs to the buffer.
+    let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
+    match b.get(..n) {
+        Some(path) if n > 0 => String::from_utf16_lossy(path).into(),
+        _ => r"C:\Windows\System32".into(),
+    }
 }
 
 /// A signal between our own processes of this Windows session
@@ -342,6 +386,13 @@ pub fn claim(name: &str) -> bool {
     }
 }
 
+/// Lets the window that is already open come to the front. Windows allows that only to the process the user has just
+/// started, which is this one.
+pub fn allow_front() {
+    // SAFETY: only passes on our own right.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
 /// Hands a request to the window that is already open.
 pub fn send_request(what: &str) {
     if document::files::replace(&config::data_folder().join("request.txt"), what.as_bytes()).is_ok() {
@@ -359,4 +410,38 @@ pub fn take_request() -> String {
 /// Tells the tray process that settings have changed.
 pub fn settings_changed() {
     Signal::new("Settings").set();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn autostart_respects_task_manager() {
+        let entry = |first| {
+            let mut e = [0u8; 12];
+            e[0] = first;
+            e
+        };
+        assert!(!switched_off(entry(2)) && !switched_off(entry(6)));
+        assert!(switched_off(entry(3)) && switched_off(entry(7)));
+    }
+
+    /// Runs again as a process of its own whose environment points to another place.
+    #[test]
+    fn environment_variables_do_not_move_the_system_folder() {
+        if let Ok(expected) = std::env::var("MESCAN_EXPECTED_FOLDER") {
+            assert_eq!(system_folder(), PathBuf::from(expected));
+            return;
+        }
+        let ok = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell::tests::environment_variables_do_not_move_the_system_folder",
+            ])
+            .env("MESCAN_EXPECTED_FOLDER", system_folder())
+            .env("SystemRoot", r"C:\elsewhere")
+            .output()
+            .unwrap();
+        assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("1 passed"));
+    }
 }

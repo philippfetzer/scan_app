@@ -95,8 +95,13 @@ pub fn error(t: &Texts, key: &str) {
     show(&t.get("error-title"), &t.get(key), None, Kind::Error);
 }
 
-pub fn done(t: &Texts) {
-    show(&t.get("removed-title"), &t.get("removed-text"), None, Kind::Question);
+pub fn done(t: &Texts, what: &str) {
+    show(
+        &t.get(&format!("{what}-title")),
+        &t.get(&format!("{what}-text")),
+        None,
+        Kind::Question,
+    );
 }
 
 pub fn working(t: &Texts, action: &str, work: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {

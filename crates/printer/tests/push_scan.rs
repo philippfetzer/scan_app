@@ -6,15 +6,16 @@ use printer::{
     push_scan::{PushEvent, PushRequest, PushService, Target, Throttle, answer_search, clean_name, parse_push},
 };
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 const PRINTER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 
 fn free_address() -> SocketAddr {
-    let u = UdpSocket::bind((PRINTER, 0)).unwrap();
-    u.local_addr().unwrap()
+    // Windows reserves blocks of 100 TCP ports for itself, so a free UDP port is often no free TCP port
+    let l = TcpListener::bind((PRINTER, 0)).unwrap();
+    l.local_addr().unwrap()
 }
 
 fn service(throttle: &Throttle) -> (PushService, Receiver<PushEvent>, SocketAddr) {
@@ -82,7 +83,7 @@ fn search_and_press() {
     let PushEvent::Pressed(Target::Pdf, permit) = e.recv_timeout(Duration::from_secs(2)).unwrap() else {
         panic!()
     };
-    // While the scan is running, every further press is visibly discarded
+    // While the scan is running, every further press is discarded, and the first one visibly
     send(a, "01");
     assert!(matches!(
         e.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -128,7 +129,7 @@ fn hundred_presses_one_scan() {
         std::thread::sleep((Duration::from_millis(95) * (i + 1)).saturating_sub(start.elapsed()));
     }
     assert!(start.elapsed() < Duration::from_secs(10));
-    assert_eq!(counter.join().unwrap(), (1, 99));
+    assert_eq!(counter.join().unwrap(), (1, 1), "one scan and one notice");
 }
 
 #[test]
@@ -145,13 +146,27 @@ fn foreign_senders_and_slow_connections() {
     u.send_to(&search(), a).unwrap();
     assert!(u.recv(&mut [0; 500]).is_err());
     assert!(e.recv_timeout(Duration::from_millis(500)).is_err());
-    // Four connections that say nothing take up all slots, but for no longer than 5 seconds
-    let silent: Vec<_> = (0..4).map(|_| TcpStream::connect(a).unwrap()).collect();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(send(a, "01"), "");
-    std::thread::sleep(Duration::from_millis(5200));
+    // Connections that say nothing do not keep the button from working. The oldest ones make room.
+    let mut silent: Vec<_> = (0..12)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            TcpStream::connect(a).unwrap()
+        })
+        .collect();
     assert!(send(a, "01").contains("OK"));
-    drop(silent);
+    assert!(matches!(
+        e.recv_timeout(Duration::from_secs(2)).unwrap(),
+        PushEvent::Pressed(Target::Jpeg, _)
+    ));
+    let start = Instant::now();
+    assert!(matches!(silent[0].read(&mut [0; 9]), Ok(0) | Err(_)));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the oldest one is closed at once"
+    );
+    // The others end after 5 seconds
+    assert!(matches!(silent[11].read(&mut [0; 9]), Ok(0) | Err(_)));
+    assert!(start.elapsed() < Duration::from_secs(6));
 }
 
 #[test]
@@ -213,14 +228,26 @@ fn throttle() {
     );
     drop(running);
     assert!(t.try_start(s + Duration::from_secs(9)).is_none());
-    let mut n = 1;
-    for i in 1..400 {
-        n += i32::from(t.try_start(s + Duration::from_secs(10 * i)).is_some());
-        if i == 359 {
-            assert_eq!(n, 120, "hourly limit");
-        }
-    }
-    assert!(n > 120, "works again after an hour");
+    // Somebody who never stops: 35 seconds per page
+    let quick = Throttle::default();
+    assert!((0..70).all(|i| quick.try_start(s + Duration::from_secs(35 * i)).is_some()));
+    // Something that presses the button all the time
+    let count = |from: u64| {
+        (from..from + 360)
+            .filter(|i| t.try_start(s + Duration::from_secs(10 * i)).is_some())
+            .count()
+    };
+    assert_eq!((count(1), count(361)), (89, 60), "hourly limit");
+    // Afterwards the button works again after a minute
+    assert!(t.try_start(s + Duration::from_secs(7200 + 60)).is_some());
+}
+
+#[test]
+fn few_notices_about_discarded_presses() {
+    let t = Throttle::default();
+    let s = Instant::now();
+    let told: Vec<_> = (0..70).filter(|i| t.may_tell(s + Duration::from_secs(*i))).collect();
+    assert_eq!(told, [0, 30, 60]);
 }
 
 #[test]

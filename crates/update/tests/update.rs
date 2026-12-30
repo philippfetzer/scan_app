@@ -24,6 +24,7 @@ fn release(version: &str, setup: &[u8]) -> Manifest {
     };
     Manifest {
         version: version.into(),
+        released: 1_798_628_400_000,
         files: ["x64", "arm64"].map(|p| (p.to_owned(), file(p))).into(),
     }
 }
@@ -86,6 +87,38 @@ fn a_new_release_is_found_and_downloaded() {
 }
 
 #[test]
+fn a_link_that_is_turned_does_not_lead_to_another_file() {
+    let (signer, public) = key(7);
+    let setup = vec![42; 5000];
+    let source = Source::new(&server(&release("1.2.0", &setup), &signer, &setup), &[&public]);
+    let base = folder("link");
+    let (real, other, link) = (base.join("real"), base.join("other"), base.join("link"));
+    let turn = |to: &PathBuf| {
+        let _ = std::fs::remove_dir(&link);
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, to])
+            .output();
+        assert!(made.unwrap().status.success());
+    };
+    for f in [&real, &other] {
+        std::fs::create_dir_all(f.join("update")).unwrap();
+    }
+    turn(&real);
+    let found = source.check("1.0.0").unwrap().unwrap();
+    let ready = source.download(&found, &link.join("update")).unwrap();
+    let name = ready.path.file_name().unwrap();
+    std::fs::write(other.join("update").join(name), b"evil").unwrap();
+    turn(&other);
+    assert_eq!(std::fs::read(link.join("update").join(name)).unwrap(), b"evil");
+    assert_eq!(std::fs::read(&ready.path).unwrap(), setup);
+    assert!(std::fs::rename(&real, base.join("away")).is_err());
+    drop(ready);
+    std::fs::remove_dir(&link).unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn wrong_signatures_and_changed_files_are_refused() {
     let ((signer, public), (_, other)) = (key(7), key(8));
     let setup = vec![1; 5000];
@@ -139,6 +172,37 @@ fn no_release_and_no_network() {
     assert_eq!(
         Source::new("http://example.com/r", &[&public]).check("1.0.0"),
         Err(Error::Offline)
+    );
+}
+
+/// The list of 1.0.0 as it was published. Later lists need the same form, because the apps out there read them.
+#[test]
+fn the_first_release_is_accepted_with_the_real_key() {
+    let json = r#"{
+ "version": "1.0.0",
+ "files": {
+  "x64": {
+   "name": "MeScan-1.0.0-x64-setup.exe",
+   "size": 15032320,
+   "sha256": "d85962d59856f04f56e885bef8db617e7407da0ef666d3268c3bb53f4155cf10"
+  },
+  "arm64": {
+   "name": "MeScan-1.0.0-arm64-setup.exe",
+   "size": 15534080,
+   "sha256": "373215319ea9df0f3b10830ff2eacc9e9e8fec9f73f51e84cd1ad7da1124f13f"
+  }
+ }
+}"#;
+    let signature = concat!(
+        "f2291ec4a78c5ac1fab40db86b0857552c65c71d866a9a8f181e7987e6f223b8",
+        "88e6e38aee8ecc8fe6a9633e05d0e0cc9c1f24be20a93f97f34c41dab4973a00"
+    );
+    let m = verify(json.as_bytes(), signature, &update::KEYS).unwrap();
+    assert!(m.version == "1.0.0" && m.files.len() == 2);
+    let changed = json.replace("1.0.0", "1.0.1");
+    assert_eq!(
+        verify(changed.as_bytes(), signature, &update::KEYS),
+        Err(Error::Untrusted)
     );
 }
 

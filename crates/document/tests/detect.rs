@@ -15,6 +15,8 @@ enum Look {
     Photo,
     /// Table with an outer frame, printed on the sheet
     Table,
+    /// Text inside of a printed frame close to the rim
+    Form,
 }
 
 #[derive(Clone, Copy)]
@@ -62,9 +64,20 @@ impl Thing {
 
     /// Ink at a place of the object, 0 to 1
     fn ink(&self, a: f32, b: f32) -> f32 {
+        if self.look == Look::Form {
+            let (r, z) = (self.w - 10.0, self.h - 10.0);
+            let inside = a > 9.8 && a < r + 0.2 && b > 9.8 && b < z + 0.2;
+            let frame = inside && (a < 10.2 || a > r - 0.2 || b < 10.2 || b > z - 0.2);
+            let text = Thing {
+                look: Look::Text,
+                ..*self
+            }
+            .ink(a, b);
+            return if frame { 1.0 } else { text };
+        }
         let line = |v: f32, at: f32| ((0.25 - (v - at).abs()) * 6.0 + 0.5).clamp(0.0, 1.0);
         match self.look {
-            Look::Empty => 0.0,
+            Look::Empty | Look::Form => 0.0,
             Look::Text => {
                 let edge = (self.w.min(self.h) * 0.12).max(3.0);
                 let row = (b - edge) % 6.0;
@@ -90,15 +103,22 @@ impl Thing {
     }
 }
 
+const A4: (f32, f32) = (210.0, 297.0);
+const LETTER: (f32, f32) = (215.9, 279.4);
+
 struct Scene {
     things: Vec<Thing>,
     lid: [f32; 3],
     /// Darkness of a broad shadow from the left
     side_shadow: f32,
+    /// How much darker the lid is towards the left and top
+    lid_shadow: f32,
     /// Width of a dark strip on the right in millimetres
     strip: f32,
     dust: usize,
     dpi: f32,
+    /// Size of the glass in millimetres
+    glass: (f32, f32),
 }
 
 fn scene(things: Vec<Thing>) -> Scene {
@@ -106,9 +126,11 @@ fn scene(things: Vec<Thing>) -> Scene {
         things,
         lid: LID,
         side_shadow: 0.0,
+        lid_shadow: 0.0,
         strip: 0.0,
         dust: 25,
         dpi: DPI,
+        glass: A4,
     }
 }
 
@@ -123,7 +145,7 @@ fn noise(x: u32, y: u32, k: u32) -> f32 {
 impl Scene {
     fn scan(&self) -> RgbImage {
         let mm = self.dpi / 25.4;
-        let (w, h) = ((210.0 * mm).round() as u32, (297.0 * mm).round() as u32);
+        let (w, h) = ((self.glass.0 * mm).round() as u32, (self.glass.1 * mm).round() as u32);
         let dust: Vec<(f32, f32, f32)> = (0..self.dust as u32)
             .map(|n| {
                 (
@@ -135,7 +157,7 @@ impl Scene {
             .collect();
         let mut i = RgbImage::from_fn(w, h, |px, py| {
             let (x, y) = ((px as f32 + 0.5) / mm, (py as f32 + 0.5) / mm);
-            let mut c = self.lid;
+            let mut c = self.lid.map(|v| v - self.lid_shadow * (-x.min(y) / 30.0).exp());
             for t in &self.things {
                 let (a, b) = t.local(x, y);
                 let wave = t.torn * (a * 1.7).sin() * (a * 0.6).cos();
@@ -171,7 +193,7 @@ impl Scene {
                 if speck {
                     v -= 90.0;
                 }
-                if x > 210.0 - self.strip {
+                if x > self.glass.0 - self.strip {
                     v = 45.0 + noise(px, py, 9) * 6.0;
                 }
                 v.clamp(0.0, 255.0) as u8
@@ -190,7 +212,10 @@ impl Scene {
 /// Corners of the object after the correction, in millimetres of the finished page, and the size of that page.
 /// Uses the same formulas as `imaging::render`.
 fn result(t: &Thing, c: &Correction) -> ([(f32, f32); 4], (f32, f32)) {
-    let (w, h) = (210.0, 297.0);
+    result_on(A4, t, c)
+}
+
+fn result_on((w, h): (f32, f32), t: &Thing, c: &Correction) -> ([(f32, f32); 4], (f32, f32)) {
     let m = c.margin * h;
     let (s, k) = c.angle.to_radians().sin_cos();
     let [l, top, r, b] = c.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
@@ -206,11 +231,15 @@ fn result(t: &Thing, c: &Correction) -> ([(f32, f32); 4], (f32, f32)) {
 
 /// Error in degrees, and in millimetres how much is cut off and how much is left over
 fn errors(t: &Thing, c: &Correction) -> (f32, f32, f32) {
+    errors_on(A4, t, c)
+}
+
+fn errors_on(glass: (f32, f32), t: &Thing, c: &Correction) -> (f32, f32, f32) {
     let mut angle = (c.angle + t.angle).rem_euclid(90.0);
     if angle > 45.0 {
         angle -= 90.0;
     }
-    let (corners, (w, h)) = result(t, c);
+    let (corners, (w, h)) = result_on(glass, t, c);
     let x = corners.map(|c| c.0);
     let y = corners.map(|c| c.1);
     let min = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min);
@@ -627,4 +656,138 @@ fn a_jpeg_shrunk_by_windows_matches_the_full_picture() {
         imaging::decode_reduced(&jpeg[..jpeg.len() / 9], 480).is_ok()
             == imaging::decode(&jpeg[..jpeg.len() / 9]).is_ok()
     );
+}
+
+/// Seen on a real scan: white paper and lid are both overexposed, so only a trace of the rim is left, and the printed
+/// frame is the most prominent rectangle.
+#[test]
+fn crooked_form_keeps_its_margins() {
+    for angle in [-13.0, -8.4, -5.0, 3.0, 8.4, 12.0] {
+        let t = Thing {
+            x: 105.0 + angle * 0.4,
+            y: 149.0,
+            w: 210.0,
+            h: 297.0,
+            angle,
+            colour: [285.0; 3],
+            look: Look::Form,
+            shadow: [60.0, 60.0, 45.0, 50.0],
+            ..Thing::default()
+        };
+        let mut s = scene(vec![t]);
+        s.lid = [285.0; 3];
+        s.lid_shadow = 45.0;
+        let (_, c) = s.look();
+        let e = errors(&t, &c);
+        println!("form {angle}: {e:?} {c:?}");
+        assert!(e.0 < 0.2, "{angle}: {c:?}");
+        // Either exactly the sheet, or no frame at all, but never the printed one
+        assert!(c.crop.is_none() || e.1 < 1.0 && e.2 < 1.0, "{angle}: {e:?} {c:?}");
+        // Beyond that the glass shows too little of the rim
+        assert!(c.found || angle.abs() > 10.0, "{angle}: {c:?}");
+    }
+}
+
+/// The size of the glass and of the sheet differ between countries. A frame may only be a size that is certain.
+#[test]
+fn letter_and_a4_are_not_mixed_up() {
+    for (glass, sheet, angle, found) in [
+        (LETTER, LETTER, -8.4, true),
+        (LETTER, LETTER, -4.0, true),
+        (LETTER, LETTER, 6.0, false),
+        (LETTER, A4, 10.0, true),
+        (A4, LETTER, -6.0, true),
+        (A4, LETTER, 4.0, false),
+    ] {
+        let t = Thing {
+            x: glass.0 / 2.0 + angle * 0.4,
+            y: glass.1 / 2.0 + 0.5,
+            w: sheet.0,
+            h: sheet.1,
+            angle,
+            colour: [285.0; 3],
+            shadow: [60.0, 60.0, 45.0, 50.0],
+            ..Thing::default()
+        };
+        let mut s = scene(vec![t]);
+        s.glass = glass;
+        s.lid = [285.0; 3];
+        s.lid_shadow = 45.0;
+        let c = s.look().1;
+        let e = errors_on(glass, &t, &c);
+        println!("{glass:?} {sheet:?} {angle}: {e:?} {c:?}");
+        assert!(e.0 < 0.2, "{angle}: {c:?}");
+        assert!(c.crop.is_none() || e.1 < 1.0 && e.2 < 1.0, "{angle}: {e:?} {c:?}");
+        // Both sizes would fit in the other cases, or no rim is visible
+        assert!(c.found || !found, "{angle}: {c:?}");
+    }
+}
+
+/// Lines on a page of 1240 x 1754 pixels
+fn drawing(lines: &[[f32; 4]]) -> RgbImage {
+    RgbImage::from_fn(1240, 1754, |x, y| {
+        let ink = lines.iter().any(|[ax, ay, bx, by]| {
+            let (dx, dy, px, py) = (bx - ax, by - ay, x as f32 - ax, y as f32 - ay);
+            let k = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (px - k * dx).hypot(py - k * dy) < 3.0
+        });
+        Rgb(if ink { [40; 3] } else { [246, 246, 244] })
+    })
+}
+
+#[test]
+fn drawings_and_signatures_do_not_turn_a_page() {
+    let up = |rows: usize, slope: f32| -> Vec<[f32; 4]> {
+        (0..rows)
+            .map(|r| 400.0 + 60.0 * r as f32)
+            .map(|y| [300.0, y, 900.0, y - 600.0 * slope])
+            .collect()
+    };
+    let star = vec![
+        [300.0, 700.0, 900.0, 560.0],
+        [300.0, 560.0, 900.0, 700.0],
+        [600.0, 300.0, 600.0, 900.0],
+    ];
+    for lines in [up(1, 0.2), up(1, 0.09), up(2, 0.09), up(5, 0.2), star] {
+        let (f, c) = detect::examine(&drawing(&lines), false);
+        assert_eq!((f.angle, c), (0.0, Correction::default()), "{lines:?}");
+    }
+    // Many parallel lines are a page that was put on the glass like that
+    for (rows, slope) in [(5, 0.04f32), (12, 0.09), (18, 0.2)] {
+        let (f, c) = detect::examine(&drawing(&up(rows, slope)), false);
+        let expected = slope.atan().to_degrees();
+        assert!((f.angle - expected).abs() < 0.25 && c.angle == f.angle, "{rows}: {f:?}");
+    }
+}
+
+#[test]
+fn a_picture_with_text_around_it_is_a_page() {
+    let on_page = |x: f32, y: f32, w: f32, h: f32, colour: [f32; 3]| Thing {
+        x,
+        y,
+        w,
+        h,
+        colour,
+        look: Look::Empty,
+        shadow: [0.0; 4],
+        ..Thing::default()
+    };
+    let page = on_page(105.0, 148.5, 209.0, 296.0, LID);
+    let photo = on_page(105.0, 130.0, 150.0, 180.0, [90.0, 110.0, 90.0]);
+    let note = on_page(105.0, 130.0, 150.0, 180.0, [225.0, 228.0, 232.0]);
+    let number = on_page(105.0, 285.0, 3.5, 2.5, [40.0; 3]);
+    let line = on_page(60.0, 260.0, 60.0, 2.0, [60.0; 3]);
+    for things in [
+        vec![page, photo, number],
+        vec![page, photo, line],
+        vec![page, note, line],
+    ] {
+        let mut s = scene(things);
+        s.dust = 5;
+        assert_eq!(s.look().1, Correction::default());
+    }
+    // Without anything else it is a photo on the glass, and with something else if the user says so
+    assert!(scene(vec![page, photo]).look().1.crop.is_some());
+    let i = scene(vec![page, photo, line]).scan();
+    assert!(detect::examine(&i, true).1.crop.is_some());
 }

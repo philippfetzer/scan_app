@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 
@@ -47,6 +47,9 @@ pub struct Installer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: String,
+    /// Day of the release in milliseconds since 1970. The first release did not state it.
+    #[serde(default)]
+    pub released: i64,
     /// `x64` and `arm64`
     pub files: BTreeMap<String, Installer>,
 }
@@ -121,6 +124,7 @@ impl Default for Source {
 
 /// A checked installer. Nobody can change or replace the file while this exists.
 pub struct Ready {
+    /// Leads to the checked file itself, not through links that somebody could turn to another place
     pub path: PathBuf,
     _file: File,
 }
@@ -135,6 +139,11 @@ impl Source {
 
     /// The latest release if it is newer than `current`
     pub fn check(&self, current: &str) -> Result<Option<Manifest>, Error> {
+        Ok(Some(self.latest()?).filter(|m| is_newer(&m.version, current)))
+    }
+
+    /// The release that GitHub calls the latest one. Its signature is checked, its age is not.
+    pub fn latest(&self) -> Result<Manifest, Error> {
         let get = |name: &str| {
             let mut d = Vec::new();
             web::get(
@@ -149,8 +158,7 @@ impl Source {
         };
         let (manifest, signature) = (get("update.json")?, get("update.json.sig")?);
         let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
-        let m = verify(&manifest, &String::from_utf8_lossy(&signature), &keys)?;
-        Ok(Some(m).filter(|m| is_newer(&m.version, current)))
+        verify(&manifest, &String::from_utf8_lossy(&signature), &keys)
     }
 
     /// Fetches the installer for this PC into `folder`, which must belong to the user.
@@ -189,11 +197,22 @@ impl Source {
         if !matches(&mut file, i).map_err(|_| Error::Storage)? {
             return Err(Error::Untrusted);
         }
-        Ok(Ready {
-            path: path.into(),
-            _file: file,
-        })
+        let path = real_path(&file).ok_or(Error::Storage)?;
+        Ok(Ready { path, _file: file })
     }
+}
+
+/// Path of an open file without any links. Its folders cannot be renamed as long as it is open. `None` for a file on
+/// another PC, where nobody knows what happens to it.
+fn real_path(f: &File) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut b = vec![0u16; 1 << 15];
+    // SAFETY: the handle is open and the buffer as long as stated.
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), b.as_mut_ptr(), b.len() as u32, 0) };
+    let path = std::ffi::OsString::from_wide(b.get(..n as usize).filter(|p| !p.is_empty())?);
+    // Windows does not start programs with this prefix. Only a drive letter may follow it.
+    let path = path.to_str()?.strip_prefix(r"\\?\")?;
+    matches!(path.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()).then(|| path.into())
 }
 
 fn matches(f: &mut File, i: &Installer) -> std::io::Result<bool> {

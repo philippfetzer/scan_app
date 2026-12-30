@@ -13,8 +13,8 @@ use image::RgbImage;
 const FINE: u32 = 1600;
 /// Longer edge of the image used to find marks
 const COARSE: u32 = 800;
-/// Longer edge of the glass in millimetres. Only used for tolerances, so Letter is close enough.
-const GLASS: f32 = 297.0;
+/// Sheets that fill the glass, in millimetres
+const SHEETS: [(f32, f32); 2] = [(210.0, 297.0), (215.9, 279.4)];
 
 /// Suggested straightening and frame. The default changes nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -41,12 +41,24 @@ impl Correction {
     }
 }
 
-/// Looks at a new scan. With `to_content` an unclear object is still cut to everything visible, which is what the
-/// user expects after choosing "photo" or "receipt".
+/// Looks at a scan of the whole glass whose resolution is not known. The proportions tell A4 from Letter.
 pub fn examine(i: &RgbImage, to_content: bool) -> (Findings, Correction) {
+    examine_scan(i, to_content, 0.0)
+}
+
+/// Looks at a new scan whose longer edge has this length in millimetres. A length no glass has is ignored. With `to_content` the user has said that there
+/// is an object, as "photo" or "receipt": then an unclear one is still cut to everything visible. Without, it may as well
+/// be a page with a picture on it.
+pub fn examine_scan(i: &RgbImage, to_content: bool, long: f32) -> (Findings, Correction) {
+    let (w, h) = (i.width() as f32, i.height() as f32);
+    let long = match long {
+        250.0..=320.0 => long,
+        _ if w.max(h) < w.min(h) * 1.35 => 279.4,
+        _ => 297.0,
+    };
     let fine = imaging::reduced(i, FINE);
-    let mut findings = imaging::examine(&fine);
-    let correction = Search::new(&fine).run(findings, to_content);
+    let (mut findings, hint) = imaging::look(&fine);
+    let correction = Search::new(&fine, long, to_content).run(findings, hint);
     findings.angle = correction.angle;
     (findings, correction)
 }
@@ -125,23 +137,42 @@ struct Side {
     step: f32,
     /// Middle of the edge on the page before turning
     middle: Point,
+    /// Visible length in pixels
+    seen: f32,
     /// Edge as `at + slope * position` along the side
     line: (f32, f32),
     /// The edge is visible up to its beginning and end
     ends: [bool; 2],
 }
 
+/// Visible part of the end of a large sheet
+#[derive(Clone, Copy)]
+struct Rim {
+    /// Where the sheet begins, also if this is its other end
+    at: f32,
+    coverage: f32,
+    visible: f32,
+    /// The other end was seen as well, so the length is certain
+    both: bool,
+}
+
 struct Object {
     angle: f32,
     /// Left, top, right, bottom on the turned page, from its middle
     area: [f32; 4],
+    /// The same, but only where an edge was seen
+    rim: [Option<f32>; 4],
     confidence: f32,
     /// A shadow on every side: certainly a sheet and nothing printed on one
     sheet: bool,
+    /// A shadow on at least one side, which nothing printed has
+    raised: bool,
 }
 
 struct Search<'a> {
     i: &'a RgbImage,
+    /// See [`examine_scan`]
+    to_content: bool,
     centre: Point,
     /// Pixels per millimetre
     mm: f32,
@@ -153,12 +184,13 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn new(i: &'a RgbImage) -> Self {
+    fn new(i: &'a RgbImage, long: f32, to_content: bool) -> Self {
         let (w, h) = i.dimensions();
         let mut s = Self {
             i,
+            to_content,
             centre: ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0),
-            mm: w.max(h) as f32 / GLASS,
+            mm: w.max(h) as f32 / long,
             limit: 5.0,
             marks: Vec::new(),
             strip: [0.0; 4],
@@ -330,7 +362,7 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn run(&self, f: Findings, to_content: bool) -> Correction {
+    fn run(&self, f: Findings, hint: f32) -> Correction {
         let all: Vec<Point> = self.marks.iter().flat_map(|m| m.points.iter().copied()).collect();
         if let Some(o) = self.objects(&all) {
             return self.framed(&o);
@@ -351,7 +383,13 @@ impl<'a> Search<'a> {
             .copied()
             .filter(|p| p.0.abs() < w - near && p.1.abs() < h - near)
             .collect();
-        if to_content {
+        // The rims of a sheet confirm an angle for which the text alone says too little
+        if hint.abs() > 2.0
+            && let Some(o) = self.sheet(hint, &content)
+        {
+            return self.framed(&o);
+        }
+        if self.to_content {
             let [l, t, r, b] = extent(&all, c.angle);
             let gap = 2.0 * self.mm;
             let area = [l - gap, t - gap, r + gap, b + gap];
@@ -364,28 +402,90 @@ impl<'a> Search<'a> {
         c
     }
 
+    /// A crooked sheet as large as the glass leaves it at the corners, and overexposed paper hardly differs from the lid.
+    /// One visible rim in each direction is enough if a sheet of a usual size fits there with all content on it.
+    /// The angle comes from the text: what is left of the rims is too short to know it better.
+    ///
+    /// If both sizes fit, only a side of which both ends are visible decides. Otherwise the page is not cut.
+    fn sheet(&self, angle: f32, content: &[Point]) -> Option<Object> {
+        if content.is_empty() {
+            return None;
+        }
+        let inside = extent(content, angle);
+        let fits: Vec<(Object, bool)> = SHEETS
+            .iter()
+            .filter_map(|(w, h)| {
+                let (w, h) = (w * self.mm, h * self.mm);
+                let (x, y) = (self.rim(0, angle, inside, w)?, self.rim(1, angle, inside, h)?);
+                let area = [x.at, y.at, x.at + w, y.at + h];
+                let object = Object {
+                    angle,
+                    area,
+                    rim: area.map(Some),
+                    confidence: x.coverage.min(y.coverage) * 0.7,
+                    sheet: true,
+                    raised: true,
+                };
+                Some((object, x.both || y.both))
+            })
+            .collect();
+        let single = fits.len() == 1;
+        let mut sure = fits.into_iter().filter(|f| f.1 || single);
+        sure.next().filter(|_| sure.next().is_none()).map(|f| f.0)
+    }
+
+    /// Finds the left or upper (`n` 0 or 1) end of a sheet of this length around the content, from its visible rims.
+    fn rim(&self, n: usize, angle: f32, inside: [f32; 4], length: f32) -> Option<Rim> {
+        // Marks are larger than what they show, and the rim can be a mark itself
+        let slack = 3.5 * self.mm;
+        let (from, to) = (inside.get(n)? + slack, inside.get(n + 2)? - length - slack);
+        let (w, h) = (self.i.width() as f32 / 2.0, self.i.height() as f32 / 2.0);
+        let full = extent(&[(-w, -h), (w, -h), (-w, h), (w, h)], angle);
+        let mut rims: Vec<(usize, Rim)> = Vec::new();
+        for k in 0..=((from - to) / 6.0).ceil().max(0.0) as i32 {
+            let start = from - k as f32 * 6.0;
+            for side in [n, n + 2] {
+                let mut area = full;
+                *area.get_mut(side)? = if side == n { start } else { start + length };
+                let s = self.edge(side, angle, area, (6, 6, 0.012), true);
+                // `at` counts outwards
+                let at = if side == n { -s.at } else { s.at - length };
+                if matches!(s.kind, Kind::Step | Kind::Shadow) && s.coverage > 0.8 && (to..=from).contains(&at) {
+                    let rim = Rim {
+                        at,
+                        coverage: s.coverage,
+                        visible: s.coverage * s.seen,
+                        both: false,
+                    };
+                    rims.push((side, rim));
+                }
+            }
+        }
+        let best = rims.iter().max_by(|a, b| a.1.visible.total_cmp(&b.1.visible))?;
+        let both = rims
+            .iter()
+            .any(|r| r.0 != best.0 && (r.1.at - best.1.at).abs() < 1.5 * self.mm);
+        Some(Rim { both, ..best.1 })
+    }
+
     fn objects(&self, all: &[Point]) -> Option<Object> {
         if all.len() < 8 {
             return None;
         }
         // Everything on the glass is one object
-        if let Some(o) = self.rectangle(all) {
+        if let Some(o) = self.rectangle(all).filter(|o| self.alone(o)) {
             return Some(o);
         }
         // The same with a hair or a crumb next to it, which must not get lost but says nothing about the shape
-        let long = self.mm * GLASS;
+        let long = self.i.width().max(self.i.height()) as f32;
         let (large, small): (Vec<&Mark>, Vec<&Mark>) = self.marks.iter().partition(|m| m.size() > long * 0.06);
         let points: Vec<Point> = large.iter().flat_map(|m| m.points.iter().copied()).collect();
         if !small.is_empty()
-            && let Some(mut o) = self.rectangle(&points)
+            && let Some(mut o) = self.rectangle(&points).filter(|o| self.alone(o))
         {
-            // Uneven light at the border of the glass can look like a mark
-            let (w, h) = (self.i.width() as f32 / 2.0, self.i.height() as f32 / 2.0);
-            let near = 5.0 * self.mm;
-            let border = |[l, t, r, b]: [f32; 4]| r < near - w || b < near - h || l > w - near || t > h - near;
             let outside: Vec<_> = small
                 .iter()
-                .filter(|m| !border(m.area))
+                .filter(|m| !self.at_end(m))
                 .map(|m| extent(&m.points, o.angle))
                 .filter(|a| !within(*a, o.area, 2.0 * self.mm))
                 .collect();
@@ -432,7 +532,36 @@ impl<'a> Search<'a> {
             angle,
             area,
             confidence: found.iter().map(|o| o.confidence).fold(1.0, f32::min),
+            rim: area.map(Some),
             sheet: false,
+            raised: false,
+        })
+    }
+
+    /// Uneven light at the border of the glass can look like a mark.
+    fn at_end(&self, m: &Mark) -> bool {
+        let (w, h) = (self.i.width() as f32 / 2.0, self.i.height() as f32 / 2.0);
+        let near = 5.0 * self.mm;
+        let [l, t, r, b] = m.area;
+        r < near - w || b < near - h || l > w - near || t > h - near
+    }
+
+    /// Whether this can be an object on the glass. A picture or a coloured box on a page has the same edges, but usually
+    /// something else around it.
+    fn alone(&self, o: &Object) -> bool {
+        if self.to_content || o.raised {
+            return true;
+        }
+        let Some(largest) = self.marks.iter().max_by(|a, b| a.size().total_cmp(&b.size())) else {
+            return true;
+        };
+        let main = extent(&largest.points, o.angle);
+        let gap = 1.5 * self.mm;
+        let end = |n: usize| o.rim.get(n).copied().flatten().or(main.get(n).copied()).unwrap_or(0.0);
+        let (l, t, r, b) = (end(0) - gap, end(1) - gap, end(2) + gap, end(3) + gap);
+        !self.marks.iter().filter(|m| !self.at_end(m)).any(|m| {
+            let a = extent(&m.points, o.angle);
+            a[2] < l || a[3] < t || a[0] > r || a[1] > b
         })
     }
 
@@ -582,7 +711,12 @@ impl<'a> Search<'a> {
             angle,
             area: out,
             confidence,
+            rim: std::array::from_fn(|n| {
+                let clear = |s: &&Side| matches!(s.kind, Kind::Step | Kind::Shadow);
+                sides.get(n).filter(clear).and(area.get(n).copied())
+            }),
             sheet: sides.iter().all(|s| s.kind == Kind::Shadow),
+            raised: sides.iter().any(|s| s.kind == Kind::Shadow),
         })
     }
 
@@ -693,6 +827,18 @@ impl<'a> Search<'a> {
 
     /// Looks for a straight edge along one side: 0 left, 1 top, 2 right, 3 bottom.
     fn side(&self, n: usize, angle: f32, area: [f32; 4], inwards: i32, outwards: i32, slope: f32) -> Side {
+        self.edge(n, angle, area, (inwards, outwards, slope), false)
+    }
+
+    /// Like `side`. With `partly` an edge counts as well if the glass shows only a part of it.
+    fn edge(
+        &self,
+        n: usize,
+        angle: f32,
+        area: [f32; 4],
+        (inwards, outwards, slope): (i32, i32, f32),
+        partly: bool,
+    ) -> Side {
         let (u, v) = axes(angle);
         let [l, t, r, b] = area;
         let ((nx, ny), tangent, offset, from, to) = match n {
@@ -707,6 +853,7 @@ impl<'a> Search<'a> {
             at: offset,
             turn: 0.0,
             coverage: 0.0,
+            seen: 0.0,
             step: 0.0,
             middle: (0.0, 0.0),
             line: (offset, 0.0),
@@ -754,12 +901,18 @@ impl<'a> Search<'a> {
             peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
             hits.extend(peaks.iter().take(3).map(|p| (*q, p.1, index, p.0)));
         }
+        out.seen = seen as f32 * (length - 2.0 * skip) / count as f32;
         // The end of the glass hides the rest of the object
-        if seen * 4 < count || self.at_border(n, angle, area) {
+        let hidden = if partly {
+            out.seen < 40.0 * self.mm
+        } else {
+            seen * 4 < count || self.at_border(n, angle, area)
+        };
+        if hidden {
             out.kind = Kind::Glass;
             return out;
         }
-        let Some((a, slope, used)) = line(&hits, count, slope, 1.4) else {
+        let Some((a, slope, used)) = line(&hits, count, if partly { seen } else { count }, slope, 1.4) else {
             return out;
         };
         let middle = f32::midpoint(from, to);
@@ -947,7 +1100,12 @@ impl<'a> Search<'a> {
         let (width, height) = (r - l, b - t);
         let mut area = o.area;
         let full = 6.0 * self.mm;
-        if width > w - full && height > h - full {
+        // A4 on Letter glass reaches over its end, and turned back it would not fit into the size of the glass
+        let over = SHEETS
+            .iter()
+            .map(|(a, b)| (a * self.mm, b * self.mm))
+            .any(|(a, b)| b > h + full && (width - a).abs() < self.mm && (height - b).abs() < self.mm);
+        if width > w - full && height > h - full && (angle == 0.0 || !over) {
             if angle == 0.0 {
                 return c;
             }
@@ -1070,8 +1228,14 @@ fn hull(points: &[Point]) -> Vec<Point> {
 
 /// Straight line `d = a + b * q` that most samples agree on, and which samples those are.
 ///
-/// Hits are position, distance, number of the sample and strength.
-fn line(hits: &[(f32, f32, usize, f32)], count: usize, slope: f32, near: f32) -> Option<(f32, f32, Vec<bool>)> {
+/// Hits are position, distance, number of the sample and strength. `visible` of `count` samples lie on the glass.
+fn line(
+    hits: &[(f32, f32, usize, f32)],
+    count: usize,
+    visible: usize,
+    slope: f32,
+    near: f32,
+) -> Option<(f32, f32, Vec<bool>)> {
     if hits.len() < 12 {
         return None;
     }
@@ -1104,7 +1268,7 @@ fn line(hits: &[(f32, f32, usize, f32)], count: usize, slope: f32, near: f32) ->
         ) else {
             continue;
         };
-        if p.2.abs_diff(r.2) * 5 < count {
+        if p.2.abs_diff(r.2) * 5 < visible {
             continue;
         }
         let b = (r.1 - p.1) / (r.0 - p.0);

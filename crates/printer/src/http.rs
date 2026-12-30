@@ -8,6 +8,8 @@ use crate::{
 use std::io::{Read, Write};
 
 const MAX_HEAD: usize = 32 * 1024;
+/// Data of a job is sent in pieces of this size, see [`send_parts`]
+const PIECE: usize = 32 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Head {
@@ -95,13 +97,16 @@ pub(crate) fn send(printer: &Printer, a: &Request, deadline: &Deadline) -> Resul
 /// `before` applies up to the first byte of the request, `after` from then on. This way connecting can be cancelled,
 /// but a job that was already started cannot.
 pub(crate) fn send_with(printer: &Printer, a: &Request, before: &Deadline, after: &Deadline) -> Result<Reply, Failed> {
-    send_parts(printer, a, &[], before, after)
+    send_parts(printer, a, &[], &|_| Ok(()), before, after)
 }
 
+/// Sends `body` right after the data of the request. `passed` is called with the size of every piece that is on its
+/// way. It may wait, and an error ends the connection.
 pub(crate) fn send_parts(
     printer: &Printer,
     a: &Request,
     body: &[u8],
+    passed: &dyn Fn(usize) -> Result<()>,
     before: &Deadline,
     after: &Deadline,
 ) -> Result<Reply, Failed> {
@@ -113,10 +118,17 @@ pub(crate) fn send_parts(
     before.check().map_err(not_sent)?;
     s.get_mut().deadline = after.clone();
     // From here on part of the request may have arrived
-    exchange(&mut s, printer, a, body, after).map_err(|error| Failed { error, sent: true })
+    exchange(&mut s, printer, a, body, passed, after).map_err(|error| Failed { error, sent: true })
 }
 
-fn exchange(s: &mut TlsChannel, printer: &Printer, a: &Request, body: &[u8], deadline: &Deadline) -> Result<Reply> {
+fn exchange(
+    s: &mut TlsChannel,
+    printer: &Printer,
+    a: &Request,
+    body: &[u8],
+    passed: &dyn Fn(usize) -> Result<()>,
+    deadline: &Deadline,
+) -> Result<Reply> {
     let mut k = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         a.method, a.path, printer.ip
@@ -132,7 +144,10 @@ fn exchange(s: &mut TlsChannel, printer: &Printer, a: &Request, body: &[u8], dea
     let write_error = |_| deadline.classify(Error::ConnectionLost);
     s.write_all(k.as_bytes()).map_err(write_error)?;
     s.write_all(a.data).map_err(write_error)?;
-    s.write_all(body).map_err(write_error)?;
+    for piece in body.chunks(PIECE) {
+        s.write_all(piece).map_err(write_error)?;
+        passed(piece.len())?;
+    }
     s.flush().map_err(write_error)?;
 
     let mut raw = Vec::new();

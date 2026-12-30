@@ -1,10 +1,15 @@
 //! Prints pages as PWG raster (PWG 5102.4) at 300 dpi. A job is sent exactly once, never again on its own.
 use crate::{
     CancelToken, Error, Printer, Result,
-    ipp::{self, Field, PrinterState, Status, tag},
+    http::Failed,
+    ipp::{self, Field, JobState, PrinterState, Status, tag},
     net::Deadline,
 };
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    thread::ScopedJoinHandle,
+    time::{Duration, Instant},
+};
 
 pub const DPI: u32 = 300;
 
@@ -210,6 +215,7 @@ pub fn check_ready(s: &Status) -> Result<()> {
     Ok(())
 }
 
+/// Sends a small job in one piece. Only connecting can be cancelled.
 pub(crate) fn send_job(
     printer: &Printer,
     more: &[Field],
@@ -218,17 +224,17 @@ pub(crate) fn send_job(
     cancel: &CancelToken,
 ) -> Result<Option<i32>> {
     // No cancelling after the first byte: a half-sent job would leave an unclear state
-    match ipp::request(
+    match ipp::request_with(
         printer,
-        0x0002,
+        PRINT_JOB,
         more,
         data,
-        &Deadline::new(Duration::from_secs(15), cancel),
+        &|_| Ok(()),
+        &Deadline::new(SHORT, cancel),
         &Deadline::fixed(limit),
     ) {
-        Ok(r) if r.status < 0x0100 => r.integer("job-id").filter(|n| *n > 0).map(Some).ok_or(Error::ReplyLost),
-        Ok(r) if r.status == 0x0507 => Err(Error::Busy),
-        Ok(r) => Err(Error::Rejected(r.status)),
+        Ok(r) if r.status < 0x0100 => job_number(&r).map(Some).ok_or(Error::ReplyLost),
+        Ok(r) => Err(refusal(r.status)),
         Err(m) => Err(match m.error {
             f @ Error::Rejected(_) => f,
             _ if m.sent => Error::ReplyLost,
@@ -237,16 +243,81 @@ pub(crate) fn send_job(
     }
 }
 
-/// Sends the job once and returns its number. After [`Error::ReplyLost`] it may be printing anyway.
-pub fn print(printer: &Printer, raster: &Raster, cancel: &CancelToken) -> Result<Option<i32>> {
-    check_ready(&ipp::status(printer, cancel)?)?;
+fn job_number(r: &ipp::Reply) -> Option<i32> {
+    r.integer("job-id").filter(|n| *n > 0)
+}
+
+fn refusal(status: u16) -> Error {
+    match status {
+        // Not accepting jobs, busy
+        0x0506 | 0x0507 => Error::Busy,
+        s => Error::Rejected(s),
+    }
+}
+
+const PRINT_JOB: u16 = 0x0002;
+const CREATE_JOB: u16 = 0x0005;
+const SEND_DOCUMENT: u16 = 0x0006;
+const CANCEL_JOB: u16 = 0x0008;
+const SHORT: Duration = Duration::from_secs(15);
+
+/// Only the tests shorten these times.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    /// Pause between two questions about the job
+    pub poll: Duration,
+    /// Without progress for this long, the printer itself is asked whether it needs help
+    pub stall: Duration,
+    /// Sending may stand still this long. The printer takes data only as fast as it prints, and a page can take minutes.
+    pub silence: Duration,
+    /// The same while the printer waits for paper or help
+    pub blocked: Duration,
+    /// How long the printer may stay unreachable while a complete job is printing
+    pub lost: Duration,
+    /// How long to wait until the printer confirms that a job was cancelled
+    pub cancel: Duration,
+    /// How long the printer may stay busy after our previous copy
+    pub idle: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(2),
+            stall: Duration::from_secs(20),
+            silence: Duration::from_secs(15 * 60),
+            blocked: Duration::from_secs(4 * 3600),
+            lost: Duration::from_secs(60),
+            cancel: Duration::from_secs(20),
+            idle: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What the caller contributes while a job is printing.
+pub struct PrintContext<'a> {
+    pub cancel: CancelToken,
+    /// One of our own jobs ended just before, so the printer may still be busy for a moment.
+    pub follows: bool,
+    pub state: &'a mut dyn FnMut(JobState),
+    pub timeouts: Timeouts,
+}
+
+/// Prints one job and waits for its end, which is `Done`, `Cancelled` or `Failed`.
+///
+/// [`Error::Unreachable`] and [`Error::UnknownCertificate`] mean that nothing was printed, so the caller may try again.
+/// After [`Error::ReplyLost`] the job may be printing anyway. All other errors mean that it was refused.
+pub fn print(printer: &Printer, raster: &Raster, ctx: &mut PrintContext) -> Result<JobState> {
+    let operations = wait_until_ready(printer, ctx)?;
     let s = raster.settings;
     let quality = if s.high_quality { 5i32 } else { 4 }.to_be_bytes();
-    let more: [Field; 8] = [
+    // No document names on the network
+    let names: [Field; 2] = [
         (tag::NAME, "requesting-user-name", b"me-scan"),
-        // No document names on the network
         (tag::NAME, "job-name", b"Me.Scan"),
-        (tag::MIME_TYPE, "document-format", b"image/pwg-raster"),
+    ];
+    let format: Field = (tag::MIME_TYPE, "document-format", b"image/pwg-raster");
+    let settings: [Field; 5] = [
         ipp::JOB_ATTRIBUTES,
         (tag::KEYWORD, "media", s.paper.name().as_bytes()),
         (
@@ -261,28 +332,354 @@ pub fn print(printer: &Printer, raster: &Raster, cancel: &CancelToken) -> Result
             if s.colour { b"color" } else { b"monochrome" },
         ),
     ];
-    // The printer accepts large jobs only as fast as it prints
-    let limit = Duration::from_secs(120 + 60 * u64::from(raster.pages));
-    send_job(printer, &more, &raster.data, limit, cancel)
+    let offered = |o: u16| operations.contains(&o.into());
+    if offered(CREATE_JOB)
+        && offered(SEND_DOCUMENT)
+        && offered(CANCEL_JOB)
+        && let Some(number) = create_job(printer, &[&names[..], &settings].concat(), &ctx.cancel)?
+    {
+        let id = number.to_be_bytes();
+        let more: [Field; 4] = [
+            (tag::INTEGER, "job-id", &id),
+            (tag::NAME, "requesting-user-name", b"me-scan"),
+            format,
+            (tag::BOOLEAN, "last-document", &[1]),
+        ];
+        return deliver(printer, SEND_DOCUMENT, &more, &raster.data, Some(number), ctx);
+    }
+    let more = [&names[..], &[format], &settings].concat();
+    deliver(printer, PRINT_JOB, &more, &raster.data, None, ctx)
 }
 
-/// Success means the device confirmed cancellation, not just receipt of the request.
-pub fn cancel_job(printer: &Printer, number: i32) -> Result<()> {
-    let more: [Field; 2] = [
-        (tag::INTEGER, "job-id", &number.to_be_bytes()),
-        (tag::NAME, "requesting-user-name", b"me-scan"),
-    ];
-    let deadline = Deadline::fixed(Duration::from_secs(15));
-    match ipp::request(printer, 0x0008, &more, &[], &deadline, &deadline) {
-        Ok(r) if r.status < 0x0100 => {
-            // Use a fresh token. The token for the running job is already cancelled.
-            match ipp::job_state(printer, number, &CancelToken::new())? {
-                ipp::JobState::Cancelled => Ok(()),
-                _ => Err(Error::ReplyLost),
+/// Returns the operations the printer offers.
+fn wait_until_ready(printer: &Printer, ctx: &PrintContext) -> Result<Vec<i32>> {
+    let patience = Deadline::new(
+        if ctx.follows { ctx.timeouts.idle } else { Duration::ZERO },
+        &ctx.cancel,
+    );
+    loop {
+        let (status, operations) = ipp::status_and_operations(printer, &ctx.cancel)?;
+        match check_ready(&status) {
+            Ok(()) => return Ok(operations),
+            Err(Error::Busy) if patience.check().is_ok() => {
+                if patience.sleep(ctx.timeouts.poll) == Err(Error::Cancelled) {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// An empty job, so its number is known before the first page is on its way. `None` if the printer clearly refuses it.
+fn create_job(printer: &Printer, more: &[Field], cancel: &CancelToken) -> Result<Option<i32>> {
+    match ipp::request(
+        printer,
+        CREATE_JOB,
+        more,
+        &Deadline::new(SHORT, cancel),
+        &Deadline::fixed(SHORT),
+    ) {
+        Ok(r) if r.status < 0x0100 => job_number(&r).map(Some).ok_or(Error::Malformed("job number")),
+        Ok(r) => match refusal(r.status) {
+            Error::Rejected(s) if s >= 0x0400 => Ok(None),
+            e => Err(e),
+        },
+        // Nothing gets printed without data. The printer drops an empty job by itself after two minutes.
+        Err(m) => Err(match m.error {
+            Error::Rejected(s) => Error::Rejected(s),
+            _ if m.sent => Error::ConnectionLost,
+            e => e,
+        }),
+    }
+}
+
+/// Shared by the thread that sends and the one that watches the job
+#[derive(Default)]
+struct Sending {
+    bytes: AtomicUsize,
+    /// No new data while the printer is asked to cancel
+    paused: AtomicBool,
+    /// Closes the connection
+    stop: CancelToken,
+}
+
+impl Sending {
+    fn passed(&self, n: usize) -> Result<()> {
+        self.bytes.fetch_add(n, Ordering::SeqCst);
+        while self.paused.load(Ordering::SeqCst) && !self.stop.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if self.stop.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Without this, a panic while watching would wait forever for the end of the sending thread.
+struct StopAtEnd<'a>(&'a Sending);
+
+impl Drop for StopAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.stop.cancel();
+    }
+}
+
+/// Sends the data of a job once and watches the job until it ends. `number` is known for a job that already exists.
+fn deliver(
+    printer: &Printer,
+    operation: u16,
+    more: &[Field],
+    data: &[u8],
+    number: Option<i32>,
+    ctx: &mut PrintContext,
+) -> Result<JobState> {
+    let sending = Sending::default();
+    std::thread::scope(|scope| {
+        let _stop = StopAtEnd(&sending);
+        let sender = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn_scoped(scope, || {
+                send(printer, operation, more, data, number.is_some(), &sending)
+            });
+        match sender {
+            Ok(sender) => watch(printer, sender, data.len(), number, &sending, ctx),
+            Err(e) => {
+                if let Some(n) = number {
+                    let _ = cancel_job(printer, n, ctx.timeouts.cancel);
+                }
+                Err(Error::System(e.to_string()))
             }
         }
-        Ok(r) => Err(Error::Rejected(r.status)),
-        Err(m) => Err(m.error),
+    })
+}
+
+fn send(
+    printer: &Printer,
+    operation: u16,
+    more: &[Field],
+    data: &[u8],
+    exists: bool,
+    sending: &Sending,
+) -> Result<ipp::Reply, Failed> {
+    // `watch` decides when to give up. This limit only exists because every deadline needs one.
+    let after = Deadline::new(Duration::from_secs(30 * 24 * 3600), &sending.stop);
+    let mut attempt = 0;
+    loop {
+        let before = Deadline::new(SHORT, &sending.stop);
+        let r = ipp::request_with(printer, operation, more, data, &|n| sending.passed(n), &before, &after);
+        attempt += 1;
+        match r {
+            // The job exists already and waits for its data, so a short network drop need not end it
+            Err(m) if exists && !m.sent && m.error == Error::Unreachable && attempt < 4 => {
+                let pause = Deadline::new(SHORT, &sending.stop).sleep(Duration::from_secs(1));
+                pause.map_err(|error| Failed { error, sent: false })?;
+            }
+            r => return r,
+        }
+    }
+}
+
+type Sender<'s> = ScopedJoinHandle<'s, Result<ipp::Reply, Failed>>;
+
+fn finish(sender: Sender) -> Result<ipp::Reply, Failed> {
+    sender.join().unwrap_or(Err(Failed {
+        error: Error::System("sending".into()),
+        sent: true,
+    }))
+}
+
+fn watch(
+    printer: &Printer,
+    sender: Sender,
+    size: usize,
+    mut number: Option<i32>,
+    sending: &Sending,
+    ctx: &mut PrintContext,
+) -> Result<JobState> {
+    let times = ctx.timeouts;
+    let mut sender = Some(sender);
+    // Ends a job whose data did not arrive completely. It must neither stay open nor print the rest later.
+    let give_up = |number: Option<i32>| match number {
+        Some(n) => cancel_job(printer, n, times.cancel).map(|_| JobState::Failed),
+        // Closing the connection is all that can be done
+        None => Err(Error::ReplyLost),
+    };
+    let (mut bytes, mut state, mut blocked) = (0, JobState::Waiting, false);
+    let (mut progress, mut asked, mut answered) = (Instant::now(), Instant::now(), Instant::now());
+    (ctx.state)(state);
+    loop {
+        if let Some(s) = sender.take_if(|s| s.is_finished()) {
+            let complete = sending.bytes.load(Ordering::SeqCst) == size;
+            match finish(s) {
+                Ok(r) if r.status < 0x0100 => {
+                    number = number.or(job_number(&r));
+                    if number.is_none() {
+                        return Err(Error::ReplyLost);
+                    }
+                }
+                Ok(r) => {
+                    if let Some(n) = number {
+                        let _ = cancel_job(printer, n, times.cancel);
+                    }
+                    return Err(refusal(r.status));
+                }
+                // Only the reply is missing. The state of the job tells what happened.
+                Err(m) if number.is_some() && complete && m.sent => {}
+                Err(m) if !m.sent || matches!(m.error, Error::Rejected(_)) => {
+                    if let Some(n) = number {
+                        let _ = cancel_job(printer, n, times.cancel);
+                    }
+                    return Err(m.error);
+                }
+                Err(_) => return give_up(number),
+            }
+            answered = Instant::now();
+        }
+        let complete = sending.bytes.load(Ordering::SeqCst) == size;
+        if ctx.cancel.is_cancelled() {
+            return cancel_running(printer, sender, number, sending, times.cancel);
+        }
+
+        let now = sending.bytes.load(Ordering::SeqCst);
+        let mut moved = now != bytes;
+        bytes = now;
+        let new = match number {
+            Some(n) => ipp::job_state(printer, n, &ctx.cancel),
+            // Without a number only the printer can be asked
+            None if bytes > 0 => Ok(JobState::Running),
+            None => Ok(JobState::Waiting),
+        };
+        match new {
+            // Cancelled at the panel or given up by the printer. It cannot be done before it has all the data.
+            Ok(s @ (JobState::Cancelled | JobState::Failed)) => return Ok(s),
+            Ok(JobState::Done) if complete => return Ok(JobState::Done),
+            Ok(JobState::Done | JobState::Unknown) | Err(_) => {}
+            Ok(s) => {
+                answered = Instant::now();
+                moved |= s != state;
+                state = s;
+            }
+        }
+        if ctx.cancel.is_cancelled() {
+            continue;
+        }
+        if moved {
+            (progress, answered, blocked) = (Instant::now(), Instant::now(), false);
+        } else if progress.elapsed() >= times.stall && asked.elapsed() >= times.stall {
+            // Without paper this printer still reports the job as if it was printing
+            let help = ipp::status(printer, &ctx.cancel).map(|s| needs_help(&s));
+            asked = Instant::now();
+            if let Ok(help) = help
+                && help != blocked
+            {
+                (progress, blocked) = (Instant::now(), help);
+            }
+        }
+        let limit = if blocked || state == JobState::Stopped {
+            times.blocked
+        } else {
+            times.silence
+        };
+        if sender.is_some() && (number.is_none() || !complete) && progress.elapsed() > limit {
+            sending.stop.cancel();
+            return give_up(number);
+        }
+        if (sender.is_none() || complete && number.is_some()) && answered.elapsed() > times.lost {
+            // The job runs on without us. Never send it again on our own.
+            return Err(Error::ReplyLost);
+        }
+        (ctx.state)(if blocked { JobState::Stopped } else { state });
+
+        let pause = Instant::now();
+        while pause.elapsed() < times.poll
+            && !ctx.cancel.is_cancelled()
+            && sender.as_ref().is_none_or(|s| !s.is_finished())
+        {
+            std::thread::sleep(Duration::from_millis(50).min(times.poll));
+        }
+    }
+}
+
+/// The user cancelled. The printer hears about it before the connection with the data ends, so that it does not
+/// mistake the end of the connection for a fault.
+fn cancel_running(
+    printer: &Printer,
+    sender: Option<Sender>,
+    number: Option<i32>,
+    sending: &Sending,
+    limit: Duration,
+) -> Result<JobState> {
+    sending.paused.store(true, Ordering::SeqCst);
+    let accepted = number.is_some_and(|n| request_cancel(printer, n, Duration::from_secs(5).min(limit)).is_ok());
+    sending.stop.cancel();
+    let reply = sender.map(finish);
+    let number = match (number, reply) {
+        (Some(n), _) => n,
+        (None, Some(Err(m))) if !m.sent => return Err(Error::Cancelled),
+        // The reply arrived at the last moment
+        (None, Some(Ok(r))) => job_number(&r).ok_or(Error::ReplyLost)?,
+        (None, _) => return Err(Error::ReplyLost),
+    };
+    Ok(match wait_for_cancel(printer, number, limit, accepted)? {
+        // The printer may call a job without its remaining data a failure
+        JobState::Failed => JobState::Cancelled,
+        s => s,
+    })
+}
+
+fn needs_help(s: &Status) -> bool {
+    let help = [
+        "media-empty",
+        "media-needed",
+        "media-jam",
+        "cover-open",
+        "door-open",
+        "interlock-open",
+        "marker-supply-empty",
+    ];
+    s.state == PrinterState::Stopped || s.reasons.iter().any(|r| help.iter().any(|h| r.starts_with(h)))
+}
+
+fn request_cancel(printer: &Printer, number: i32, limit: Duration) -> Result<()> {
+    let id = number.to_be_bytes();
+    let more: [Field; 2] = [
+        (tag::INTEGER, "job-id", &id),
+        (tag::NAME, "requesting-user-name", b"me-scan"),
+    ];
+    let deadline = Deadline::fixed(limit);
+    match ipp::request(printer, CANCEL_JOB, &more, &deadline, &deadline)? {
+        r if r.status < 0x0100 => Ok(()),
+        r => Err(Error::Rejected(r.status)),
+    }
+}
+
+/// Cancels a job and waits until it has ended. Success means that the printer confirmed the end, not just that it
+/// received the request: the result is `Cancelled`, or `Failed` or `Done` if the job ended by itself before.
+/// Without that confirmation the error is [`Error::ReplyLost`].
+pub fn cancel_job(printer: &Printer, number: i32, limit: Duration) -> Result<JobState> {
+    wait_for_cancel(printer, number, limit, false)
+}
+
+fn wait_for_cancel(printer: &Printer, number: i32, limit: Duration, mut accepted: bool) -> Result<JobState> {
+    let start = Instant::now();
+    // Even with little time left every question gets a fair chance
+    let rest = || {
+        limit
+            .saturating_sub(start.elapsed())
+            .clamp(Duration::from_secs(2), SHORT)
+    };
+    loop {
+        // A refusal is also the answer for a job that has ended, or that ends after the current page
+        accepted = accepted || request_cancel(printer, number, rest()).is_ok();
+        // Not the token of the job, because that one is already cancelled
+        match ipp::job_state(printer, number, &CancelToken::new()) {
+            Ok(s) if s.is_finished() => return Ok(s),
+            _ if start.elapsed() >= limit => return Err(Error::ReplyLost),
+            _ => std::thread::sleep(Duration::from_millis(500).min(limit / 10)),
+        }
     }
 }
 

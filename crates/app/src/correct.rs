@@ -22,9 +22,19 @@ impl Wish {
         }
     }
 
-    /// First editing steps for a new scan
-    pub fn plan(self, i: &RgbImage) -> (Findings, Steps) {
-        let (findings, found) = detect::examine(i, self.profile != Profile::Document);
+    /// Looks at a scan that is already stored. `None` if that fails: then the page simply stays as it was scanned.
+    pub fn examine(self, jpeg: &[u8], dpi: u32) -> Option<(Findings, Steps)> {
+        let work = || {
+            let (w, h) = imaging::size(jpeg).ok()?;
+            Some(self.plan(&imaging::decode_reduced(jpeg, 1600).ok()?, long_edge(w, h, dpi)))
+        };
+        // Not even a mistake in the analysis may cost the page
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(None)
+    }
+
+    /// First editing steps for a new scan whose longer edge has this length in millimetres
+    fn plan(self, i: &RgbImage, long: f32) -> (Findings, Steps) {
+        let (findings, found) = detect::examine_scan(i, self.profile != Profile::Document, long);
         let mut s = Steps::default();
         place(&mut s, &found, self.straighten, self.crop, i.dimensions());
         // A white background would spoil photos and coloured objects.
@@ -33,8 +43,13 @@ impl Wish {
     }
 }
 
+/// Longer edge in millimetres
+pub fn long_edge(w: u32, h: u32, dpi: u32) -> f32 {
+    w.max(h) as f32 / dpi.max(1) as f32 * 25.4
+}
+
 /// Page that is decoded once and may be examined again after quarter turns
-pub fn again(s: &mut Steps, base: &RgbImage, straighten: bool, crop: bool) {
+pub fn again(s: &mut Steps, base: &RgbImage, long: f32, straighten: bool, crop: bool) {
     let turned = imaging::render(
         base.clone(),
         &Steps {
@@ -43,7 +58,7 @@ pub fn again(s: &mut Steps, base: &RgbImage, straighten: bool, crop: bool) {
         },
         false,
     );
-    let (_, found) = detect::examine(&turned, true);
+    let (_, found) = detect::examine_scan(&turned, true, long);
     place(s, &found, straighten, crop, turned.dimensions());
 }
 
@@ -97,6 +112,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_look_changes_nothing() {
+        let wish = Wish {
+            profile: Profile::Receipt,
+            straighten: true,
+            crop: true,
+        };
+        let jpeg = imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(note()), 90).unwrap();
+        assert!(wish.examine(&jpeg, 121).is_some_and(|f| f.1.crop.is_some()));
+        assert!(wish.examine(&jpeg, 0).is_some());
+        assert!(wish.examine(b"damaged", 300).is_none());
+    }
+
+    #[test]
     fn every_combination_of_switches_works() {
         let i = note();
         let plan = |straighten, crop| {
@@ -105,7 +133,7 @@ mod tests {
                 straighten,
                 crop,
             }
-            .plan(&i)
+            .plan(&i, 297.0)
             .1
         };
         let both = plan(true, true);

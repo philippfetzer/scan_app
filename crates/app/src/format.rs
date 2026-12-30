@@ -24,6 +24,14 @@ pub fn date_time(ms: i64, zone: Option<i32>) -> String {
     format!("{} {}", text(&d, nd), text(&t, nt))
 }
 
+/// Only the day, on this PC
+pub fn date(ms: i64) -> String {
+    let (s, mut d, none) = (local(ms), [0u16; 128], std::ptr::null());
+    // SAFETY: the buffer is as long as stated, null selects the user's region.
+    let n = unsafe { GetDateFormatEx(none, DATE_SHORTDATE, &raw const s, none, d.as_mut_ptr(), 128, none) };
+    text(&d, n)
+}
+
 /// Always 2026-12-29 14.05.33, sortable and valid everywhere
 pub fn file_stamp(ms: i64, zone: Option<i32>) -> String {
     let [y, m, d, h, mi, s] = document::pdf::local_time(ms, zone.unwrap_or_else(|| offset(ms)));
@@ -38,10 +46,46 @@ pub fn decimal(v: f64) -> String {
     format!("{v:.1}").replace('.', &text(&b, n))
 }
 
+/// For example 72 %, 72% or %72, depending on the region
+pub fn percent(v: u32) -> String {
+    let setting = |which| {
+        let mut b = [0u16; 8];
+        // SAFETY: the buffer is as long as stated, null selects the user's region.
+        let n = unsafe { GetLocaleInfoEx(std::ptr::null(), which, b.as_mut_ptr(), 8) };
+        text(&b, n)
+    };
+    arrange(v, &setting(LOCALE_SPERCENT), &setting(LOCALE_IPOSITIVEPERCENT))
+}
+
+fn arrange(v: u32, sign: &str, order: &str) -> String {
+    let sign = if sign.is_empty() { "%" } else { sign };
+    // The number and its sign must not end up on two lines
+    match order {
+        "1" => format!("{v}{sign}"),
+        "2" => format!("{sign}{v}"),
+        "3" => format!("{sign}\u{a0}{v}"),
+        _ => format!("{v}\u{a0}{sign}"),
+    }
+}
+
 /// Letter instead of A4 according to the region set in Windows
 pub fn letter_paper() -> bool {
     let mut b = [0u16; 8];
     // SAFETY: the buffer is as long as stated, null selects the user's region.
     let n = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_IPAPERSIZE, b.as_mut_ptr(), 8) };
     matches!(text(&b, n).as_str(), "1" | "5")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn percent_follows_the_region() {
+        // German, English, Turkish, Basque
+        assert_eq!(arrange(72, "%", "0"), "72\u{a0}%");
+        assert_eq!(arrange(72, "%", "1"), "72%");
+        assert_eq!(arrange(72, "%", "2"), "%72");
+        assert_eq!(arrange(72, "", "3"), "%\u{a0}72");
+        assert!(percent(5).contains('5'));
+    }
 }

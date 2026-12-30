@@ -1,3 +1,4 @@
 # The Visual C++ runtime is missing on many PCs, so it becomes part of the program
 [target.'cfg(target_env = "msvc")']
-rustflags = ["-C", "target-feature=+crt-static"]
+# Control Flow Guard makes it harder to misuse a memory error, also one in a library
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]

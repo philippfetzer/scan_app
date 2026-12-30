@@ -14,7 +14,21 @@ impl Main {
 
     pub(super) fn home(&self, k: &ViewContext<Self>) -> View {
         if self.settings.printer.is_none() {
-            return self.pairing(k);
+            // Without the settings nobody knows whether a printer is connected
+            return if self.unreadable {
+                page(
+                    self.page_width(),
+                    vec![
+                        text(t("settings-unreadable")).into(),
+                        Button::new()
+                            .content(t("try-again"))
+                            .on_click(k.callback(|()| Msg::Reload))
+                            .into(),
+                    ],
+                )
+            } else {
+                self.pairing(k)
+            };
         }
         let w = self.page_width();
         let mut v: Vec<View> = vec![
@@ -126,6 +140,10 @@ impl Main {
         if let Some(found) = &self.found {
             if found.is_empty() {
                 v.push(text(t("pair-none")).into());
+            } else if found.len() >= printer::discovery::MAX_FOUND {
+                v.push(text(t("pair-full")).into());
+            } else if found.len() > 1 {
+                v.push(text(t("pair-several")).into());
             }
             for s in found {
                 let ip = s.ip;
@@ -196,7 +214,9 @@ pub(super) fn tanks(c: &Condition, w: f64, h: f64) -> View {
     let tank = |(n, i): (usize, &printer::ipp::Ink)| -> View {
         let percent = i.percent.map(f64::from);
         let name = ink_name(&i.name);
-        let value = percent.map_or("\u{2013}".into(), |p| format!("{p:.0} %"));
+        let value = i
+            .percent
+            .map_or("\u{2013}".into(), |p| crate::format::percent(p.into()));
         StackPanel::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .grid_column(n as i32)
