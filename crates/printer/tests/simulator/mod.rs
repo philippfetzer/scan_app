@@ -118,7 +118,24 @@ pub struct State {
     pub job_reply: Option<Vec<u8>>,
     pub job_state: i32,
     pub print_reply_lost: bool,
+    /// Every connection ends at once, as in a network drop
+    pub away: bool,
+    /// Reply to Create-Job instead of a new job. Empty: the job is created but the connection ends before the reply.
+    pub create_reply: Option<Vec<u8>>,
+    /// The printer takes no more data of a job after this many bytes, for example because it is still printing
+    pub hold_at: Option<usize>,
+    /// The connection breaks after this many bytes of a job
+    pub drop_at: Option<usize>,
+    /// Refuses this many requests to cancel before accepting one
+    pub cancel_refusals: usize,
+    /// How often the job still counts as running after it was cancelled
+    pub cancel_delay: usize,
     // Observations
+    /// Created with Create-Job, waits for its data
+    pub job_open: bool,
+    pub jobs_created: usize,
+    pub job_cancelled: bool,
+    pub sending: usize,
     pub open: Option<String>,
     pub created: usize,
     pub closed: Vec<String>,
@@ -162,6 +179,16 @@ impl Simulator {
             job_reply: None,
             job_state: 9,
             print_reply_lost: false,
+            away: false,
+            create_reply: None,
+            hold_at: None,
+            drop_at: None,
+            cancel_refusals: 0,
+            cancel_delay: 0,
+            job_open: false,
+            jobs_created: 0,
+            job_cancelled: false,
+            sending: 0,
             open: None,
             created: 0,
             closed: Vec::new(),
@@ -177,6 +204,9 @@ impl Simulator {
             std::thread::spawn(move || {
                 for c in l.incoming().flatten() {
                     let (state, tls) = (state.clone(), tls.clone());
+                    if state.lock().unwrap().away {
+                        continue;
+                    }
                     std::thread::spawn(move || {
                         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
                         if let Ok(s) = tls.accept(c) {
@@ -256,6 +286,13 @@ fn http(mut s: TlsChannel, state: &Mutex<State>) -> std::io::Result<()> {
             .find_map(|z| z.strip_prefix("Content-Length: "))
             .map_or(0, |n| n.parse().unwrap());
         while d.len() < i + 4 + n {
+            // Data of a job (Print-Job, Send-Document)
+            if head.starts_with("POST /ipp/print") && d.len() > i + 8 && matches!(d[i + 7], 2 | 6) {
+                state.lock().unwrap().sending = d.len();
+                if !takes_more(state, d.len()) {
+                    return Ok(());
+                }
+            }
             read_more(&mut s, state, &mut d)?;
         }
         break (head, d[i + 4..].to_vec());
@@ -321,22 +358,84 @@ fn http(mut s: TlsChannel, state: &Mutex<State>) -> std::io::Result<()> {
             }
         }
         ("POST", "/ipp/print") => match content[3] {
-            2 => {
+            2 | 6 => {
                 let mut l = state.lock().unwrap();
-                let i = content.windows(4).position(|w| w == b"\x03\0\0\0").unwrap();
+                let i = content
+                    .windows(4)
+                    .position(|w| w == b"\x03\0\0\0" || w == b"\x03RaS")
+                    .unwrap();
                 l.printed.push(content[i + 1..].to_vec());
+                l.job_open = false;
                 if l.print_reply_lost {
                     return Ok(());
                 }
                 l.job_reply.clone().unwrap_or_else(|| ipp_reply(&[(2, "job-id", 7)]))
             }
-            9 => ipp_reply(&[(2, "job-state", state.lock().unwrap().job_state)]),
+            5 => {
+                let mut l = state.lock().unwrap();
+                match l.create_reply.clone() {
+                    Some(r) if r.is_empty() => return Ok(()),
+                    Some(r) => r,
+                    None => {
+                        (l.job_open, l.job_cancelled) = (true, false);
+                        l.jobs_created += 1;
+                        ipp_reply(&[(2, "job-id", 7)])
+                    }
+                }
+            }
+            8 => {
+                let mut l = state.lock().unwrap();
+                if l.cancel_refusals > 0 {
+                    l.cancel_refusals -= 1;
+                    ipp_status(0x0404)
+                } else {
+                    (l.job_open, l.job_cancelled) = (false, true);
+                    ipp_status(0)
+                }
+            }
+            9 => {
+                let mut l = state.lock().unwrap();
+                let now = if l.job_cancelled {
+                    if l.cancel_delay > 0 {
+                        l.cancel_delay -= 1;
+                        5
+                    } else {
+                        7
+                    }
+                } else if l.job_open && l.job_state == 9 {
+                    5
+                } else {
+                    l.job_state
+                };
+                ipp_reply(&[(2, "job-state", now)])
+            }
             _ => state.lock().unwrap().ipp.clone(),
         },
         _ => empty_reply("400 Bad Request"),
     };
     s.write_all(&reply)?;
     s.shutdown()
+}
+
+/// Waits as long as the printer takes no data. `false` ends the connection.
+fn takes_more(state: &Mutex<State>, received: usize) -> bool {
+    loop {
+        let l = state.lock().unwrap();
+        if l.job_cancelled || l.drop_at.is_some_and(|n| received >= n) {
+            return false;
+        }
+        if l.hold_at.is_none_or(|n| received < n) {
+            return true;
+        }
+        drop(l);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Reply without attributes
+pub fn ipp_status(status: u16) -> Vec<u8> {
+    let [a, b] = status.to_be_bytes();
+    as_http("application/ipp", &[2, 0, a, b, 0, 0, 0, 1, 3])
 }
 
 pub fn ipp_reply(integers: &[(u8, &str, i32)]) -> Vec<u8> {
@@ -455,6 +554,7 @@ pub fn scan(n: &Simulator, after_push: bool, cancel: &CancelToken) -> printer::R
         timeouts: Timeouts {
             busy: Duration::from_secs(3),
             image: Some(Duration::from_secs(3)),
+            away: Duration::from_secs(1),
         },
     };
     printer::escl::scan(&n.printer, &SETTINGS, &mut u)

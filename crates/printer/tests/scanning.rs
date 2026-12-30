@@ -317,6 +317,85 @@ fn cancel_in_every_phase() {
     recovers(&n);
 }
 
+/// A caller repeats a scan after `Unreachable`, so that error must never appear once a job exists.
+#[test]
+fn network_drop_during_a_scan_never_starts_a_second_one() {
+    let n = Simulator::new();
+    let run = |comes_back: bool| {
+        std::thread::scope(|scope| {
+            escl::scan(
+                &n.printer,
+                &SETTINGS,
+                &mut ScanContext {
+                    after_push: false,
+                    cancel: no_cancel(),
+                    remember: &mut |_| {
+                        n.state().away = true;
+                        if comes_back {
+                            scope.spawn(|| {
+                                std::thread::sleep(Duration::from_millis(500));
+                                n.state().away = false;
+                            });
+                        }
+                        Ok(())
+                    },
+                    phase: &mut |_| {},
+                    timeouts: Timeouts {
+                        away: Duration::from_secs(2),
+                        ..Timeouts::default()
+                    },
+                },
+            )
+        })
+    };
+    assert!(run(true).unwrap().jpeg == *IMAGE);
+    assert_eq!(n.state().created, 1);
+    recovers(&n);
+    let before = n.state().created;
+    assert_eq!(run(false).unwrap_err(), Error::ConnectionLost);
+    assert_eq!(n.state().created, before + 1);
+}
+
+/// `Ok` is always a complete page. The caller sees by its own token that it was cancelled as well.
+#[test]
+fn cancelling_after_the_image_keeps_the_page() {
+    let n = Simulator::new();
+    let cancel = no_cancel();
+    let s = escl::scan(
+        &n.printer,
+        &SETTINGS,
+        &mut ScanContext {
+            after_push: false,
+            cancel: cancel.clone(),
+            remember: &mut |_| Ok(()),
+            phase: &mut |p| {
+                if p == escl::Phase::Checking {
+                    cancel.cancel();
+                }
+            },
+            timeouts: Timeouts::default(),
+        },
+    )
+    .unwrap();
+    assert!(cancel.is_cancelled() && s.closed && s.jpeg == *IMAGE);
+}
+
+/// Another device took over the old address. It must count as unreachable, so that the app looks for the printer.
+#[test]
+fn device_without_encryption_is_not_the_printer() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut p = Simulator::new().printer;
+    p.ports.ipps = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            use std::io::{Read, Write};
+            let _ = c.read(&mut [0; 2000]);
+            let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        }
+    });
+    assert_eq!(ipp::status(&p, &no_cancel()).unwrap_err(), Error::Unreachable);
+}
+
 #[test]
 fn closing_is_retried_and_reported_honestly() {
     let n = Simulator::new();
@@ -551,20 +630,11 @@ fn nozzle_check_only_when_possible() {
 }
 
 #[test]
-fn uncertain_print_and_rejected_cancel_are_not_successes() {
+fn uncertain_print_is_not_a_success() {
     let n = Simulator::new();
     for reply in [simulator::ipp_reply(&[]), simulator::ipp_reply(&[(2, "job-id", 0)])] {
         n.state().job_reply = Some(reply);
         assert_eq!(nozzle_check::print(&n.printer, &no_cancel()), Err(Error::ReplyLost));
     }
     assert_eq!(n.state().printed.len(), 2);
-    n.state().ipp = simulator::as_http("application/ipp", &[2, 0, 4, 4, 0, 0, 0, 1, 3]);
-    assert_eq!(
-        printer::printing::cancel_job(&n.printer, 7),
-        Err(Error::Rejected(0x0404))
-    );
-    n.state().ipp = simulator::ipp_reply(&[]);
-    assert_eq!(printer::printing::cancel_job(&n.printer, 7), Err(Error::ReplyLost));
-    n.state().job_state = 7;
-    assert_eq!(printer::printing::cancel_job(&n.printer, 7), Ok(()));
 }
