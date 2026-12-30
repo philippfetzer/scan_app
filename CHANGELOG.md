@@ -4,9 +4,57 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### New
+
+- Printing can be cancelled while pages are still being sent, and the app shows what the printer is doing in the meantime.
+- The licences of all libraries are part of the installation.
+
+### Changed
+
+- Me.Scan asks before it closes while something is running or not saved yet, also during an update.
+- Pages are no longer added to a PDF if that would remove its restrictions or its second password.
+- Hands-free scanning stops after a blank page.
+- Clearer and more consistent texts in all ten languages. Percentages follow the Windows region.
+
 ### Fixed
 
+Scans and documents
+
 - A sheet as large as the glass is now also straightened if it lies more than 8 degrees crooked, and cut to exactly A4 or Letter. A printed frame on the page is not mistaken for its rim.
+- Pages with a picture and text are no longer cut to the picture.
+- A scan is stored before it is straightened and cut, so a failure there can no longer lose it.
+- Damaged or partly lost sessions repair themselves. Those that cannot be opened stay in the list and say why, and lost pages are counted.
+- Deleting a session removes all of it or nothing.
+- A frame or black area that was not confirmed is no longer dropped silently.
+- Saved JPEGs contain their resolution, and saving works in folders with very long paths.
+
+Printing and the printer
+
+- Long print jobs are no longer cut off, not even while the printer waits for paper.
+- With several copies, the app waits for the printer between copies and says how many were printed if something goes wrong.
+- Printing a TIFF file prints all of its pages. The print view says why a PDF cannot be shown.
+- A cancelled copy is no longer printed.
+- A short network drop during a scan no longer starts a second scan.
+- The printer is found again even if another device has taken its old address, and forged replies can no longer hide it.
+- Away from home the tray searches for the printer less often.
+- Warnings about ink and the maintenance box are no longer repeated when a reply gets lost, and notices for the button on the printer appear in time.
+
+The app
+
+- Damaged settings are repaired as far as possible instead of being lost, and the printer stays set up.
+- Windows always fit on the screen, and the small panel has room for large text.
+- Starting Me.Scan again brings the open window to the front.
+- Screen readers read out page numbers and the handles of a frame.
+- The settings explain why the printer cannot find this PC in a public network.
+
+Installation and updates
+
+- Installing works again after an interrupted removal or update.
+- Files in the program folder that do not belong to Me.Scan are no longer deleted.
+- Removing also deletes the automatic start of all signed-in users.
+- After an administrator confirmed the installation for somebody else, Me.Scan no longer starts in the wrong account.
+- Clear messages if Me.Scan is open for another user, another installation is running, or a newer version is installed.
+- An outdated list of releases is reported instead of "This is the latest version".
 
 ## [1.0.0] - 2026-12-30
 

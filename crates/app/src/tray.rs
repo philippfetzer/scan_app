@@ -499,7 +499,13 @@ fn summary(c: &Condition) -> String {
         .status
         .ink
         .iter()
-        .filter_map(|i| Some(format!("{} {} %", crate::ui::ink_name(&i.name), i.percent?)))
+        .filter_map(|i| {
+            Some(format!(
+                "{} {}",
+                crate::ui::ink_name(&i.name),
+                crate::format::percent(i.percent?.into())
+            ))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     format!("ET-2950\n{ink}")
