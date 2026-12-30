@@ -176,5 +176,182 @@ fn untouched_pages_keep_the_original_image() {
         panic!()
     };
     assert_eq!(data, jpeg());
-    assert_eq!(export::picture(&jpeg(), &Steps::default(), false).unwrap(), jpeg());
+}
+
+#[test]
+fn pictures_know_their_size_on_paper() {
+    let grey = Steps {
+        mode: Mode::Grey,
+        ..Steps::default()
+    };
+    let density = |d: &[u8]| (d[..4].to_vec(), d[6..11].to_vec(), d[13..18].to_vec());
+    let expected = (vec![0xff, 0xd8, 0xff, 0xe0], b"JFIF\0".to_vec(), vec![1, 1, 44, 1, 44]);
+    let changed = export::picture(&jpeg(), &grey, 300, false).unwrap();
+    assert_eq!(density(&changed), expected);
+    // The picture is passed through byte for byte, with or without a header of its own
+    let same = export::picture(&jpeg(), &Steps::default(), 300, false).unwrap();
+    assert_eq!(density(&same), expected);
+    assert_eq!((&same[..13], &same[18..]), (&jpeg()[..13], &jpeg()[18..]));
+    let bare = [&jpeg()[..2], &jpeg()[20..]].concat();
+    let added = export::picture(&bare, &Steps::default(), 300, false).unwrap();
+    assert_eq!(density(&added), expected);
+    assert_eq!(added[20..], bare[2..]);
+    assert_eq!(imaging::decode(&added).unwrap(), imaging::decode(&bare).unwrap());
+}
+
+/// Encrypts like other programs do, with two passwords and any permissions.
+fn encrypted(owner: &str, user: &str, permissions: lopdf::Permissions) -> Vec<u8> {
+    use lopdf::{EncryptionState, EncryptionVersion, encryption::crypt_filters::*};
+    use std::{collections::BTreeMap, sync::Arc};
+    let plain = pdf::create(vec![page(&Steps::default(), Quality::Small)], &meta(None, false)).unwrap();
+    let mut doc = lopdf::Document::load_mem(&plain).unwrap();
+    let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+    let state = EncryptionState::try_from(EncryptionVersion::V5 {
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+        file_encryption_key: &[7; 32],
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: owner,
+        user_password: user,
+        permissions,
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn appending_never_weakens_protection() {
+    use lopdf::Permissions;
+    let all = Permissions::all();
+    for (owner, user, permissions, password) in [
+        // Opens for everyone, but has restrictions
+        ("owner", "", Permissions::PRINTABLE, None),
+        ("owner", "", Permissions::PRINTABLE, Some("owner")),
+        // The second password would be lost
+        ("owner", "user", all, Some("user")),
+        ("owner", "user", all, Some("owner")),
+        ("same", "same", Permissions::PRINTABLE, Some("same")),
+    ] {
+        let data = encrypted(owner, user, permissions);
+        assert_eq!(pdf::inspect(&data, password), Err(Error::Restricted), "{owner} {user}");
+        let more = pdf::append(&data, password, vec![page(&Steps::default(), Quality::Small)], false);
+        assert_eq!(more, Err(Error::Restricted));
+        // Printing is still possible
+        if password.is_some() {
+            draw(&data, "restricted", password);
+        }
+    }
+    let data = encrypted("same", "same", all);
+    assert!(pdf::inspect(&data, Some("same")).unwrap().protected);
+    assert_eq!(pdf::inspect(&data, None), Err(Error::PasswordNeeded));
+}
+
+#[test]
+fn metadata_cannot_fill_the_memory() {
+    let plain = pdf::create(vec![page(&Steps::default(), Quality::Small)], &meta(None, true)).unwrap();
+    let mut doc = lopdf::Document::load_mem(&plain).unwrap();
+    // The mark of PDF/A behind the limit is not found, which shows that reading stops there
+    let mut text = vec![b' '; 3 << 20];
+    text.extend(b"pdfaid");
+    let mut s = lopdf::Stream::new(lopdf::Dictionary::new(), text);
+    s.compress().unwrap();
+    let id = doc.add_object(s);
+    doc.catalog_mut().unwrap().set("Metadata", id);
+    let mut data = Vec::new();
+    doc.save_to(&mut data).unwrap();
+    assert!(!pdf::inspect(&data, None).unwrap().archive);
+}
+
+/// Pages of 8 x 8 pixels in one shade each. A `true` marks a small preview, which is not a page.
+fn tiff(big_endian: bool, pages: &[(u8, bool)]) -> Vec<u8> {
+    let two = |v: u16| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let four = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+    let mut out = if big_endian {
+        b"MM\0*".to_vec()
+    } else {
+        b"II*\0".to_vec()
+    };
+    out.extend(four(8));
+    for (n, (shade, preview)) in pages.iter().enumerate() {
+        let pixels = out.len() as u32 + 2 + 9 * 12 + 4;
+        out.extend(two(9));
+        for (tag, value) in [
+            (254u16, u32::from(*preview)),
+            (256, 8),
+            (257, 8),
+            (258, 8),
+            (259, 1),
+            (262, 1),
+            (273, pixels),
+            (278, 8),
+            (279, 64),
+        ] {
+            out.extend(two(tag));
+            out.extend(two(4));
+            out.extend(four(1));
+            out.extend(four(value));
+        }
+        out.extend(four(if n + 1 < pages.len() { pixels + 64 } else { 0 }));
+        out.extend([*shade; 64]);
+    }
+    out
+}
+
+#[test]
+fn every_page_of_a_tiff_is_printed() {
+    let file = std::env::temp_dir().join(format!("mescan-pages-{}.tif", std::process::id()));
+    let open = |data: &[u8]| {
+        std::fs::write(&file, data).unwrap();
+        Source::open(&file, None)
+    };
+    for big_endian in [false, true] {
+        let s = open(&tiff(
+            big_endian,
+            &[(200, false), (90, true), (20, false), (120, false)],
+        ))
+        .unwrap();
+        assert_eq!(s.pages().unwrap(), 3);
+        for (n, shade) in [(1, 20), (0, 200), (2, 120)] {
+            assert_eq!(s.sheet(n, (50, 50)).unwrap().get_pixel(25, 25).0, [shade; 3]);
+        }
+        assert!(s.sheet(3, (50, 50)).is_err());
+        assert_eq!(open(&tiff(big_endian, &[(200, false)])).unwrap().pages().unwrap(), 1);
+        // The rest is missing: better nothing than only a part
+        let whole = tiff(big_endian, &[(200, false), (20, false)]);
+        assert!(open(&whole[..190]).is_err());
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// The ranges of a character map may only differ in the last byte, and a block holds at most 100 of them.
+#[test]
+fn character_map_follows_the_standard() {
+    let mut p = page(&Steps::default(), Quality::Small);
+    p.words = words();
+    let data = pdf::create(vec![p], &meta(None, true)).unwrap();
+    let doc = lopdf::Document::load_mem(&data).unwrap();
+    let map = doc
+        .objects
+        .values()
+        .filter_map(|o| String::from_utf8(o.as_stream().ok()?.decompressed_content().ok()?).ok())
+        .find(|t| t.contains("beginbfrange"))
+        .unwrap();
+    let mut next = 0u32;
+    for block in map.split("beginbfrange\n").skip(1) {
+        let ranges: Vec<&str> = block.lines().take_while(|l| *l != "endbfrange").collect();
+        assert!(ranges.len() <= 100);
+        for r in ranges {
+            let v: Vec<u32> = r
+                .split(' ')
+                .map(|t| u32::from_str_radix(t.trim_matches(['<', '>']), 16).unwrap())
+                .collect();
+            assert!(v[0] == next && v[2] == v[0] && v[0] >> 8 == v[1] >> 8, "{r}");
+            next = v[1] + 1;
+        }
+    }
+    assert_eq!(next, 0x1_0000);
 }

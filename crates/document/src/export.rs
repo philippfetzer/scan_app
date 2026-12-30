@@ -122,10 +122,10 @@ fn channels(d: &[u8]) -> Option<u8> {
     }
 }
 
-/// Page as an image file
-pub fn picture(original: &[u8], steps: &Steps, png: bool) -> Result<Vec<u8>> {
+/// Page as an image file. A JPEG knows its size on paper.
+pub fn picture(original: &[u8], steps: &Steps, dpi: u32, png: bool) -> Result<Vec<u8>> {
     if !png && steps.is_original() && original.starts_with(&[0xff, 0xd8]) {
-        return Ok(original.to_vec());
+        return Ok(imaging::with_resolution(original.to_vec(), dpi));
     }
     let i = DynamicImage::ImageRgb8(finished(original, steps)?);
     if png {
@@ -133,7 +133,7 @@ pub fn picture(original: &[u8], steps: &Steps, png: bool) -> Result<Vec<u8>> {
         i.write_to(&mut out, image::ImageFormat::Png)?;
         Ok(out.into_inner())
     } else {
-        imaging::encode_jpeg(&i, 92)
+        Ok(imaging::with_resolution(imaging::encode_jpeg(&i, 92)?, dpi))
     }
 }
 

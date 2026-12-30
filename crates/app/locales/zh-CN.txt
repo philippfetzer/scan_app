@@ -224,6 +224,7 @@ error-newer = 此扫描件来自较新版本的 Me.Scan。
 error-pdf = 此 PDF 已损坏或不受支持。
 error-password = 此 PDF 需要密码。
 error-archive = PDF/A 文件不能设置密码。
+error-restricted = 此 PDF 限制更改或设有第二个密码。添加页面会使这种保护失效，因此未作任何更改。
 error-recognition = Windows 没有此语言的文字识别功能。请在 Windows 设置中添加该语言。
 review-warning = 此会话已恢复或来自旧版本。导出或打印前请检查每页的遮盖区域。
 review-confirm = 已检查所有页面

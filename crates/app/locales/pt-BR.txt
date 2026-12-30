@@ -224,6 +224,7 @@ error-newer = Esta digitalização vem de uma versão mais nova do Me.Scan.
 error-pdf = Este PDF está danificado ou não é compatível.
 error-password = Este PDF precisa da senha.
 error-archive = Arquivos PDF/A não podem ter senha.
+error-restricted = Este PDF está protegido contra alterações ou tem uma segunda senha. Adicionar páginas removeria essa proteção, por isso nada foi alterado.
 error-recognition = O Windows não tem reconhecimento de texto para este idioma. Adicione o idioma nas configurações do Windows.
 review-warning = Sessão recuperada ou antiga. Confira as ocultações em cada página antes de exportar ou imprimir.
 review-confirm = Conferi todas as páginas

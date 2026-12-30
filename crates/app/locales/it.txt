@@ -224,6 +224,7 @@ error-newer = Questa scansione proviene da una versione più recente di Me.Scan.
 error-pdf = Questo PDF è danneggiato o non supportato.
 error-password = Per questo PDF serve la password.
 error-archive = I file PDF/A non possono avere una password.
+error-restricted = Questo PDF è protetto dalle modifiche o ha una seconda password. Aggiungendo pagine questa protezione andrebbe persa, quindi non è stato modificato nulla.
 error-recognition = Windows non ha il riconoscimento del testo per questa lingua. Aggiungi la lingua nelle impostazioni di Windows.
 review-warning = Sessione recuperata o precedente. Verifica gli oscuramenti su ogni pagina prima di esportare o stampare.
 review-confirm = Ho controllato tutte le pagine

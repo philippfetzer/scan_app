@@ -67,7 +67,7 @@ fn scan(target: &str) -> Result<String, String> {
                 &s.target(),
                 &name,
                 "jpg",
-                &export::picture(&scan.jpeg, &page.steps, false)?,
+                &export::picture(&scan.jpeg, &page.steps, 300, false)?,
             )?;
             return Ok(false);
         }

@@ -224,6 +224,7 @@ error-newer = This scan comes from a newer version of Me.Scan.
 error-pdf = This PDF is damaged or not supported.
 error-password = This PDF needs its password.
 error-archive = PDF/A files cannot have a password.
+error-restricted = This PDF is protected against changes or has a second password. Adding pages would remove that protection, so nothing was changed.
 error-recognition = Windows has no text recognition for this language. Add the language in the Windows settings.
 review-warning = Recovered or older session. Verify redactions on every page before exporting or printing.
 review-confirm = I checked all pages

@@ -224,6 +224,7 @@ error-newer = 이 스캔은 더 새로운 버전의 Me.Scan에서 만들어졌�
 error-pdf = 이 PDF는 손상되었거나 지원되지 않습니다.
 error-password = 이 PDF에는 암호가 필요합니다.
 error-archive = PDF/A 파일에는 암호를 설정할 수 없습니다.
+error-restricted = 이 PDF는 변경이 제한되어 있거나 두 번째 암호가 있습니다. 페이지를 추가하면 보호가 사라지므로 아무것도 변경하지 않았습니다.
 error-recognition = Windows에 이 언어의 텍스트 인식이 없습니다. Windows 설정에서 언어를 추가하세요.
 review-warning = 복구되었거나 이전 버전의 세션입니다. 내보내거나 인쇄하기 전에 모든 페이지의 가림 처리를 확인하세요.
 review-confirm = 모든 페이지를 확인했습니다

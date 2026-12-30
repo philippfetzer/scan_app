@@ -32,7 +32,7 @@ fn mask() -> Steps {
 #[test]
 fn redaction_after_straightening() {
     let red = |angle| {
-        let png = export::picture(&sample(), &Steps { angle, ..mask() }, true).unwrap();
+        let png = export::picture(&sample(), &Steps { angle, ..mask() }, 300, true).unwrap();
         imaging::decode(&png)
             .unwrap()
             .pixels()
