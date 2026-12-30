@@ -139,6 +139,7 @@ pub fn document_error(e: &document::Error) -> &'static str {
         E::PdfDamaged => "error-pdf",
         E::PasswordNeeded => "error-password",
         E::PasswordWithArchive => "error-archive",
+        E::Restricted => "error-restricted",
         E::NoRecognition => "error-recognition",
         E::System(_) => "error-system",
     })

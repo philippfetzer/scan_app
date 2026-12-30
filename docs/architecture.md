@@ -41,9 +41,13 @@ Data is stored in `%LOCALAPPDATA%\Me.Scan`. Set `MESCAN_DATA` to use another fol
 
 ## Finding the object on the glass
 
-`document::detect::examine` looks at a reduced copy of a new scan and suggests an angle, a frame and extra room around the page. The result is stored as normal steps, so it can be undone and the original stays untouched.
+`document::detect::examine_scan` looks at a reduced copy of a new scan and suggests an angle, a frame and extra room around the page. It gets the real length of the glass, so A4 and Letter are told apart. The result is stored as normal steps, so it can be undone and the original stays untouched.
 
-- An object is only accepted if real edges are visible on its sides. Printed frames, bars and pictures on a page are turned down.
+This happens after the scan was stored. If it fails, the page stays as it was scanned. Until it is done the editor shows no preview, and saving, printing or editing the page finishes it first. It never replaces steps that the user has set.
+
+- An object is only accepted if real edges are visible on its sides. Printed frames, bars and pictures on a page are turned down, also if text or anything else lies around a picture. After choosing "photo" or "receipt" the frame is cut anyway.
+- The further a page would be turned, the more parallel lines have to agree, about two plus one per degree. The rims of a sheet count as well. A slanted signature or drawing turns nothing.
+- If the visible rims fit both A4 and Letter, the page is only straightened.
 - When in doubt, only lines of text are straightened and nothing is cropped. Marks outside of the edges enlarge the frame.
 - `Steps::margin` adds room around the page, so corners are not lost at large angles. Older sessions have none and look the same as before.
 
@@ -103,6 +107,8 @@ Rules of the crate:
 
 ## Storage
 
-After validation, Me.Scan flushes and publishes the original under a new page ID. The atomic swap of session.json commits the change. session.bak mirrors the latest commit when possible. A missing or damaged index, orphaned pages and older redaction masks trigger review. The previous manifest format is read on demand. A newer primary schema stops recovery.
+After validation, Me.Scan flushes and publishes the original under a new page ID. The atomic swap of session.json commits the change. session.bak mirrors the latest commit when possible. A missing or damaged index, orphaned pages, images that are gone and older redaction masks trigger review. The previous manifest format is read on demand. A newer primary schema stops recovery.
 
-Removal and replacement only change membership in the manifest. Removed originals stay on disk until the entire session is deleted. Export jobs capture their session, its data and the keep option. Automatic deletion requires an unchanged editor, matching disk state and only recognised files.
+If the manifest cannot be written, the image stays on disk. Another attempt with the same scan uses it again, otherwise it is found when the session is opened. A complete image that still has its temporary name is found as well. The counter `order` only sorts the list: if it is damaged, it continues after the highest number of all sessions. Sessions that cannot be opened stay in the list, `Summary::problem` holds the reason. A new session without a page removes its folder when it is closed.
+
+Removal and replacement only change membership in the manifest. Removed originals stay on disk until the entire session is deleted. Export jobs capture their session, its data and the keep option. Deleting renames the folder first, so a session is gone completely or not at all. Automatic deletion requires an unchanged editor, matching disk state and only recognised files.

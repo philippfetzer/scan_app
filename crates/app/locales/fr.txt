@@ -225,6 +225,7 @@ error-newer = Cette numérisation provient d’une version plus récente de Me.S
 error-pdf = Ce PDF est endommagé ou n’est pas pris en charge.
 error-password = Ce PDF nécessite son mot de passe.
 error-archive = Les fichiers PDF/A ne peuvent pas avoir de mot de passe.
+error-restricted = Ce PDF est protégé contre les modifications ou possède un second mot de passe. L’ajout de pages supprimerait cette protection, rien n’a donc été modifié.
 error-recognition = Windows n’a pas de reconnaissance de texte pour cette langue. Ajoutez la langue dans les paramètres Windows.
 review-warning = Session récupérée ou ancienne. Vérifiez le masquage de chaque page avant tout export ou impression.
 review-confirm = Toutes les pages sont vérifiées

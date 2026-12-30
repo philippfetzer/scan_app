@@ -34,6 +34,8 @@ pub enum Error {
     Newer,
     PdfDamaged,
     PasswordNeeded,
+    /// Adding pages would take protection away from this PDF.
+    Restricted,
     /// PDF/A does not allow passwords.
     PasswordWithArchive,
     /// Windows has no text recognition for this language.

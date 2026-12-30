@@ -7,7 +7,7 @@ use crate::{
 };
 use document::{
     export::finished,
-    imaging::{self, Frame, Mode, Steps},
+    imaging::{self, Findings, Frame, Mode, Steps},
     session::{Page, Session},
 };
 use std::{collections::HashMap, sync::Arc};
@@ -44,6 +44,8 @@ pub enum Edit {
     Opened,
     Previewed(u64, u64, String, Option<Preview>),
     Thumb(u64, String, Steps, Vec<u8>),
+    /// A new page was examined in the background
+    Examined(u64, String, Found),
 }
 
 pub struct Preview {
@@ -65,15 +67,10 @@ pub struct Target {
     pub page: Option<String>,
     pub dpi: u32,
     pub wish: Wish,
-    pub analysis: Option<(imaging::Findings, Steps)>,
 }
 
-impl Target {
-    pub fn analyse(&mut self, jpeg: &[u8]) -> document::Result<()> {
-        self.analysis = Some(self.wish.plan(&imaging::decode_reduced(jpeg, 1600)?));
-        Ok(())
-    }
-}
+/// Result of a look at a new page, `None` if there is nothing to correct
+type Found = Option<(Findings, Steps)>;
 
 pub struct Editor {
     pub instance: u64,
@@ -81,6 +78,8 @@ pub struct Editor {
     pub dirty: bool,
     loading_thumb: bool,
     pub session: Session,
+    /// New pages that are stored, but not straightened and cropped yet
+    examining: HashMap<String, Wish>,
     store: Store,
     selected: usize,
     /// Reduced original of the page shown last, so that changes appear at once
@@ -113,6 +112,7 @@ impl Editor {
             loading_thumb: false,
             dirty: false,
             session,
+            examining: HashMap::new(),
             store,
             selected: 0,
             base: None,
@@ -143,12 +143,49 @@ impl Editor {
         self.session.data.pages.get(self.selected)
     }
 
-    /// Everything needed to read the pages outside of the window's thread
+    /// Everything needed to read the pages outside of the window's thread. Nothing leaves the window uncorrected only
+    /// because it was fast.
     pub fn pages(&self) -> PageSet {
+        let mut pages = self.session.data.pages.clone();
+        for p in &mut pages {
+            if let Some(wish) = self.examining.get(&p.id) {
+                correct_page(p, self.examine(&p.id, *wish, p.dpi));
+            }
+        }
         PageSet {
             store: self.store.clone(),
             session: self.session.id(),
-            pages: self.session.data.pages.clone(),
+            pages,
+        }
+    }
+
+    fn examine(&self, page: &str, wish: Wish, dpi: u32) -> Found {
+        wish.examine(&self.session.original(page).ok()?, dpi)
+    }
+
+    /// Takes over the result for a new page. Without effect if the page was finished in another way before.
+    fn examined(&mut self, page: &str, found: Found) {
+        if self.examining.remove(page).is_some()
+            && let Some(p) = self.session.data.pages.iter_mut().find(|p| p.id == page)
+        {
+            self.dirty |= correct_page(p, found);
+        }
+    }
+
+    /// Does what is left to do for new pages now. Without this, a change by the user would meet a page that is corrected
+    /// a moment later.
+    fn finish(&mut self) {
+        let left: Vec<(String, u32)> = self
+            .session
+            .data
+            .pages
+            .iter()
+            .filter(|p| self.examining.contains_key(&p.id))
+            .map(|p| (p.id.clone(), p.dpi))
+            .collect();
+        for (id, dpi) in left {
+            let found = self.examining.get(&id).and_then(|w| self.examine(&id, *w, dpi));
+            self.examined(&id, found);
         }
     }
 
@@ -159,6 +196,11 @@ impl Editor {
     }
 
     pub fn flush(&mut self) -> document::Result<()> {
+        self.finish();
+        self.write()
+    }
+
+    fn write(&mut self) -> document::Result<()> {
         if self.dirty {
             self.session.touch()?;
             self.dirty = false;
@@ -180,9 +222,8 @@ impl Editor {
         } else {
             self.session.data.pages.len()
         };
-        let (info, steps) = target.analysis.clone().ok_or(document::Error::Image)?;
-        self.session
-            .insert(at, jpeg, target.dpi, info, steps, target.page.as_deref())?;
+        let page = self.session.insert(at, jpeg, target.dpi, target.page.as_deref())?;
+        self.examining.insert(page.id, target.wish);
         self.dirty = false;
         Ok(at)
     }
@@ -191,6 +232,14 @@ impl Editor {
         let at = self.insert_scan(target, &scan.jpeg)?;
         self.tool = None;
         self.selected = at.min(self.session.data.pages.len().saturating_sub(1));
+        if let Some(p) = self.page() {
+            let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
+            let (id, dpi, wish) = (p.id.clone(), p.dpi, target.wish);
+            c.spawn_background(move |_| {
+                let found = store.original(&session, &id).ok().and_then(|j| wish.examine(&j, dpi));
+                Msg::Edit(Edit::Examined(instance, id, found))
+            });
+        }
         if self.hands_free && can_continue && target.purpose != Purpose::Replace {
             self.tick_id = ticket();
             self.countdown = Some(PAUSE);
@@ -226,6 +275,10 @@ impl Editor {
             self.shown = None;
             return;
         };
+        // Follows as soon as the page is straight, otherwise it would jump
+        if self.examining.contains_key(&p.id) {
+            return;
+        }
         if self.original {
             // Quarter turns stay, otherwise the comparison would be hard to read.
             p.steps = Steps {
@@ -267,7 +320,7 @@ impl Editor {
             .data
             .pages
             .iter()
-            .find(|p| self.thumbs.get(&p.id).is_none_or(|t| t.0 != p.steps))
+            .find(|p| !self.examining.contains_key(&p.id) && self.thumbs.get(&p.id).is_none_or(|t| t.0 != p.steps))
             .cloned()
         else {
             return;
@@ -299,6 +352,16 @@ impl Drop for Editor {
             config::log(&format!("closing editor: {e}"))
         }
     }
+}
+
+/// `true` if the page is different now. Steps that are already there stay.
+fn correct_page(p: &mut Page, found: Found) -> bool {
+    let Some((findings, steps)) = found else { return false };
+    (p.skew, p.blank) = (findings.angle, findings.blank);
+    if p.steps.is_original() {
+        p.steps = steps;
+    }
+    true
 }
 
 /// One white pixel as PNG
@@ -433,6 +496,18 @@ impl Main {
         }
         let Some(e) = &mut self.editor else { return };
         let mut problem = None;
+        if matches!(
+            edit,
+            Edit::Remove
+                | Edit::Change(_)
+                | Edit::Correct(..)
+                | Edit::ToAll
+                | Edit::Tool(Some(_))
+                | Edit::Apply
+                | Edit::Original(_)
+        ) {
+            e.finish();
+        }
         match edit {
             Edit::Name(n) => {
                 if e.session.data.name != n {
@@ -592,9 +667,10 @@ impl Main {
                     return;
                 };
                 let old = p.steps.clone();
+                let long = correct::long_edge(p.width, p.height, p.dpi);
                 let straight = straight.unwrap_or(old.angle != 0.0);
                 let cut = crop.unwrap_or(old.crop.is_some());
-                correct::again(&mut p.steps, &base, straight, cut);
+                correct::again(&mut p.steps, &base, long, straight, cut);
                 if crop == Some(true) && p.steps.crop.is_none() {
                     p.steps = old;
                     self.say(InfoBarSeverity::Informational, t("auto-none"), None);
@@ -643,6 +719,18 @@ impl Main {
                     e.thumbs.insert(id, (steps, image));
                 }
                 e.thumbnails(c);
+            }
+            Edit::Examined(instance, id, found) => {
+                if e.instance != instance {
+                    return;
+                }
+                e.examined(&id, found);
+                problem = e.write().err();
+                if e.page().is_some_and(|p| p.id == id) {
+                    e.refresh(c);
+                } else {
+                    e.thumbnails(c);
+                }
             }
         }
         if let Some(x) = problem {
@@ -1361,6 +1449,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_pages_are_corrected_in_time_and_only_once() {
+        let folder = std::env::temp_dir().join(format!("MeScan-editor-{}", std::process::id()));
+        let store = Store::new(&folder).unwrap();
+        let mut e = Editor::new(store.create("").unwrap(), store.clone());
+        // A coloured card in the middle of the glass
+        let scan = image::RgbImage::from_fn(620, 877, |x, y| {
+            let card = (150..400).contains(&x) && (200..360).contains(&y);
+            image::Rgb(if card { [40, 60, 120] } else { [250; 3] })
+        });
+        let jpeg = imaging::encode_jpeg(&image::DynamicImage::ImageRgb8(scan), 90).unwrap();
+        let target = Target {
+            purpose: Purpose::NewPage,
+            session: Some(e.session.id()),
+            page: None,
+            dpi: 75,
+            wish: Wish {
+                profile: Profile::Photo,
+                straighten: true,
+                crop: true,
+            },
+        };
+        for n in 0..3 {
+            assert_eq!(e.insert_scan(&target, &jpeg).unwrap(), n);
+        }
+        let ids: Vec<String> = e.session.data.pages.iter().map(|p| p.id.clone()).collect();
+        // Stored without changes, but handed out with them
+        assert!(e.session.data.pages.iter().all(|p| p.steps.is_original()));
+        assert!(e.pages().pages.iter().all(|p| p.steps.crop.is_some()));
+        // Steps that are already there stay
+        e.session.data.pages[1].steps.turns = 1;
+        e.examined(&ids[1], e.examine(&ids[1], target.wish, 75));
+        assert!(e.session.data.pages[1].steps.crop.is_none());
+        // A failed look leaves the page as it is
+        e.examined(&ids[2], None);
+        e.flush().unwrap();
+        assert!(e.session.data.pages[0].steps.crop.is_some() && e.session.data.pages[2].steps.is_original());
+        // Removed by the user, then the result of the background arrives
+        e.session.data.pages[0].steps = Steps::default();
+        e.examined(&ids[0], e.examine(&ids[0], target.wish, 75));
+        assert!(e.session.data.pages[0].steps.is_original() && !e.dirty);
+        drop(e);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
