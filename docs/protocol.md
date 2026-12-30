@@ -68,6 +68,8 @@ A short session on port 1865 ends this waiting time. Every packet starts with `I
 | Finish | `0x2000` | `FIN x0000000`, 64 byte reply |
 | Release | `0x2101` | none |
 
+The port takes one connection at a time. After a connection that ended without a request it refused all others for minutes, so setup leaves it alone and its certificate is checked when it is used.
+
 After that a scan starts within 0.3 seconds. Reserving and releasing alone is not enough. No scan command is sent here, the scan itself always runs over eSCL.
 
 ## Nozzle check (undocumented)

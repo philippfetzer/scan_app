@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-30
+
+Corrections after a complete review and a security audit. An update is recommended for everybody.
+
 ### New
 
 - Printing can be cancelled while pages are still being sent, and the app shows what the printer is doing in the meantime.
@@ -48,6 +52,7 @@ Printing and the printer
 - A cancelled copy is no longer printed.
 - A short network drop during a scan no longer starts a second scan.
 - The printer is found again even if another device has taken its old address, and forged replies can no longer hide it.
+- Connecting the printer works again right after it was disconnected or connected from another PC.
 - Silent devices in the network no longer keep the app from finding the printer again.
 - Other devices can no longer flood the screen with notices about the button on the printer, or hide the notice about a scan.
 - Away from home the tray searches for the printer less often.
@@ -73,6 +78,15 @@ Installation and updates
 - The daily search for updates reports a list of releases that fails the security check.
 - An outdated list of releases is reported instead of "This is the latest version".
 
+### Known issues
+
+- Printing, copying and cancelling were tested against a simulated printer. On paper, only the prototype was tried.
+- Installing, updating and removing were not tried again by hand with this version. If an update fails, download the installer from this page.
+- After it was connected with version 1.0.0, the printer may answer the button on the printer about 30 seconds late. Switching the printer off and on once helps.
+- Other devices in the same network can still imitate a press of the button on the printer. The page then stays on this PC, and a notice appears.
+- Text recognition is not available for Hindi.
+- The button on the printer needs a network that Windows treats as private.
+
 ## [1.0.0] - 2026-12-30
 
 The first release: everything the Epson ET-2950 can do over the network, in one small Windows app.
@@ -97,5 +111,6 @@ The first release: everything the Epson ET-2950 can do over the network, in one 
 - The button on the printer needs a network that Windows treats as private.
 - The x64 version on an ARM64 PC can crash while closing after it has drawn a PDF. Use the ARM64 version there.
 
-[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...dev
+[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.1...dev
+[1.0.1]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/philippfetzer/scan_app/releases/tag/v1.0.0

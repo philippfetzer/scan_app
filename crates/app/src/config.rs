@@ -341,6 +341,10 @@ pub fn sessions() -> document::Result<document::session::Store> {
 /// Only times, states and error kinds, never document names or content. Starts over at 256 KB.
 pub fn log(text: &str) {
     use std::io::Write;
+    // Tests must not write into the log of an installed app
+    if cfg!(test) {
+        return;
+    }
     let path = data_folder().join("log.txt");
     rotate(&path);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "document"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "image",
  "jpeg-encoder",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "me-scan"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "document",
  "image",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "printer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "jpeg-encoder",
  "native-tls",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sha2",
  "windows",
@@ -1031,7 +1031,7 @@ checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "update"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ed25519-dalek",
  "serde",

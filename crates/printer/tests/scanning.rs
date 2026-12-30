@@ -4,7 +4,7 @@
 mod simulator;
 
 use printer::{
-    CancelToken, Error, Printer,
+    CancelToken, Error, Printer, epson,
     escl::{self, Job, ScanContext, Timeouts},
     ipp::{self, PrinterState},
     jpeg, nozzle_check, pairing,
@@ -39,21 +39,24 @@ fn pairing_reads_model_and_uuid() {
 
 #[test]
 fn pairing_requires_same_certificate_and_right_model() {
-    for foreign in 1..3 {
-        let a = [0, 1, 2].map(|i| {
-            if i == foreign {
-                Certificate::Foreign
-            } else {
-                Certificate::Own
-            }
-        });
-        let n = Simulator::with([127, 0, 0, 1].into(), a);
-        assert!(matches!(
-            pairing::pair(n.printer.ip, n.printer.ports, &no_cancel()),
-            Err(Error::UnknownCertificate { .. })
-        ));
-        assert_eq!(n.state().bytes, 0);
-    }
+    use Certificate::{Foreign, Own};
+    let n = Simulator::with([127, 0, 0, 1].into(), [Own, Foreign, Own]);
+    assert!(matches!(
+        pairing::pair(n.printer.ip, n.printer.ports, &no_cancel()),
+        Err(Error::UnknownCertificate { .. })
+    ));
+    assert_eq!(n.state().bytes, 0);
+    // Epson's port may be busy with somebody else, and is checked when it is used
+    let mut n = Simulator::with([127, 0, 0, 1].into(), [Own, Own, Foreign]);
+    assert!(pairing::pair(n.printer.ip, n.printer.ports, &no_cancel()).is_ok());
+    let before = n.state().bytes;
+    assert!(matches!(
+        epson::release(&n.printer, &no_cancel()),
+        Err(Error::UnknownCertificate { .. })
+    ));
+    assert_eq!(n.state().bytes, before);
+    n.printer.ports.epson = 1;
+    assert!(pairing::pair(n.printer.ip, n.printer.ports, &no_cancel()).is_ok());
     let n = Simulator::new();
     let f = String::from_utf8(simulator::CAPABILITIES.to_vec())
         .unwrap()

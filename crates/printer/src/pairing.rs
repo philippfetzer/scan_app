@@ -19,16 +19,15 @@ pub struct Pairing {
     pub model: String,
 }
 
-/// Reads the certificate on all three ports, then asks for model and identifier.
+/// Reads the certificate, then asks for model and identifier. Epson's own port is left alone: it takes one connection at
+/// a time and may refuse all others after one without a request. Its certificate is checked whenever it is used.
 /// The user has chosen this device, so the app stores the result right away. From then on only this certificate counts.
 pub fn pair(ip: Ipv4Addr, ports: Ports, cancel: &CancelToken) -> Result<Pairing> {
     let read_fingerprint = |port| tls::fingerprint(ip, port, &Deadline::new(Duration::from_secs(10), cancel));
     let fingerprint = read_fingerprint(ports.https)?;
-    for port in [ports.ipps, ports.epson] {
-        let found = read_fingerprint(port)?;
-        if found != fingerprint {
-            return Err(Error::UnknownCertificate { found });
-        }
+    let found = read_fingerprint(ports.ipps)?;
+    if found != fingerprint {
+        return Err(Error::UnknownCertificate { found });
     }
     let mut printer = Printer {
         ip,
