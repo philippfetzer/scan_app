@@ -43,15 +43,19 @@ impl Correction {
 
 /// Looks at a scan of the whole glass whose resolution is not known. The proportions tell A4 from Letter.
 pub fn examine(i: &RgbImage, to_content: bool) -> (Findings, Correction) {
-    let (w, h) = (i.width() as f32, i.height() as f32);
-    let letter = w.max(h) < w.min(h) * 1.35;
-    examine_scan(i, to_content, if letter { 279.4 } else { 297.0 })
+    examine_scan(i, to_content, 0.0)
 }
 
-/// Looks at a new scan whose longer edge has this length in millimetres. With `to_content` the user has said that there
+/// Looks at a new scan whose longer edge has this length in millimetres. A length no glass has is ignored. With `to_content` the user has said that there
 /// is an object, as "photo" or "receipt": then an unclear one is still cut to everything visible. Without, it may as well
 /// be a page with a picture on it.
 pub fn examine_scan(i: &RgbImage, to_content: bool, long: f32) -> (Findings, Correction) {
+    let (w, h) = (i.width() as f32, i.height() as f32);
+    let long = match long {
+        250.0..=320.0 => long,
+        _ if w.max(h) < w.min(h) * 1.35 => 279.4,
+        _ => 297.0,
+    };
     let fine = imaging::reduced(i, FINE);
     let (mut findings, hint) = imaging::look(&fine);
     let correction = Search::new(&fine, long, to_content).run(findings, hint);

@@ -156,9 +156,7 @@ fn replacing_a_page_tracks_identity_after_reordering() {
             straighten: true,
             crop: true,
         },
-        analysis: None,
     };
-    target.analyse(&bytes).unwrap();
     let other = e.session.add(0, &bytes, 300).unwrap();
     assert_eq!(e.insert_scan(&target, &bytes).unwrap(), 1);
     assert_eq!(e.session.data.pages[0].id, other.id);
