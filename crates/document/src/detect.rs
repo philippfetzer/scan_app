@@ -15,6 +15,8 @@ const FINE: u32 = 1600;
 const COARSE: u32 = 800;
 /// Longer edge of the glass in millimetres. Only used for tolerances, so Letter is close enough.
 const GLASS: f32 = 297.0;
+/// Sheets that fill the glass, in millimetres
+const SHEETS: [(f32, f32); 2] = [(210.0, 297.0), (215.9, 279.4)];
 
 /// Suggested straightening and frame. The default changes nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -125,10 +127,20 @@ struct Side {
     step: f32,
     /// Middle of the edge on the page before turning
     middle: Point,
+    /// Visible length in pixels
+    seen: f32,
     /// Edge as `at + slope * position` along the side
     line: (f32, f32),
     /// The edge is visible up to its beginning and end
     ends: [bool; 2],
+}
+
+/// Visible part of the end of a large sheet
+struct Rim {
+    /// Where the sheet begins, also if this is its other end
+    at: f32,
+    coverage: f32,
+    visible: f32,
 }
 
 struct Object {
@@ -351,6 +363,11 @@ impl<'a> Search<'a> {
             .copied()
             .filter(|p| p.0.abs() < w - near && p.1.abs() < h - near)
             .collect();
+        if c.angle.abs() > 2.0
+            && let Some(o) = self.sheet(c.angle, &content)
+        {
+            return self.framed(&o);
+        }
         if to_content {
             let [l, t, r, b] = extent(&all, c.angle);
             let gap = 2.0 * self.mm;
@@ -362,6 +379,62 @@ impl<'a> Search<'a> {
             c.margin = self.room(extent(&content, c.angle));
         }
         c
+    }
+
+    /// A crooked sheet as large as the glass leaves it at the corners, and overexposed paper hardly differs from the lid.
+    /// One visible rim in each direction is enough if a sheet of a usual size fits there with all content on it.
+    /// The angle comes from the text: what is left of the rims is too short to know it better.
+    fn sheet(&self, angle: f32, content: &[Point]) -> Option<Object> {
+        if content.is_empty() {
+            return None;
+        }
+        let inside = extent(content, angle);
+        let mut found: Option<(f32, Object)> = None;
+        for (w, h) in SHEETS {
+            let (w, h) = (w * self.mm, h * self.mm);
+            if let (Some(x), Some(y)) = (self.rim(0, angle, inside, w), self.rim(1, angle, inside, h)) {
+                let object = Object {
+                    angle,
+                    area: [x.at, y.at, x.at + w, y.at + h],
+                    confidence: x.coverage.min(y.coverage) * 0.7,
+                    sheet: true,
+                };
+                // One rim alone fits both sizes. Then it is the first one, which also has more room for the content.
+                let visible = x.visible + y.visible;
+                if found.as_ref().is_none_or(|f| visible > f.0 * 1.2) {
+                    found = Some((visible, object));
+                }
+            }
+        }
+        found.map(|f| f.1)
+    }
+
+    /// Finds the left or upper (`n` 0 or 1) end of a sheet of this length around the content, from its visible rims.
+    fn rim(&self, n: usize, angle: f32, inside: [f32; 4], length: f32) -> Option<Rim> {
+        // Marks are larger than what they show, and the rim can be a mark itself
+        let slack = 3.5 * self.mm;
+        let (from, to) = (inside.get(n)? + slack, inside.get(n + 2)? - length - slack);
+        let (w, h) = (self.i.width() as f32 / 2.0, self.i.height() as f32 / 2.0);
+        let full = extent(&[(-w, -h), (w, -h), (-w, h), (w, h)], angle);
+        let mut rims: Vec<Rim> = Vec::new();
+        for k in 0..=((from - to) / 6.0).ceil().max(0.0) as i32 {
+            let start = from - k as f32 * 6.0;
+            for side in [n, n + 2] {
+                let mut area = full;
+                *area.get_mut(side)? = if side == n { start } else { start + length };
+                let s = self.edge(side, angle, area, (6, 6, 0.012), true);
+                // `at` counts outwards
+                let at = if side == n { -s.at } else { s.at - length };
+                if matches!(s.kind, Kind::Step | Kind::Shadow) && s.coverage > 0.8 && (to..=from).contains(&at) {
+                    rims.push(Rim {
+                        at,
+                        coverage: s.coverage,
+                        visible: s.coverage * s.seen,
+                    });
+                }
+            }
+        }
+        rims.into_iter().max_by(|a, b| a.visible.total_cmp(&b.visible))
     }
 
     fn objects(&self, all: &[Point]) -> Option<Object> {
@@ -693,6 +766,18 @@ impl<'a> Search<'a> {
 
     /// Looks for a straight edge along one side: 0 left, 1 top, 2 right, 3 bottom.
     fn side(&self, n: usize, angle: f32, area: [f32; 4], inwards: i32, outwards: i32, slope: f32) -> Side {
+        self.edge(n, angle, area, (inwards, outwards, slope), false)
+    }
+
+    /// Like `side`. With `partly` an edge counts as well if the glass shows only a part of it.
+    fn edge(
+        &self,
+        n: usize,
+        angle: f32,
+        area: [f32; 4],
+        (inwards, outwards, slope): (i32, i32, f32),
+        partly: bool,
+    ) -> Side {
         let (u, v) = axes(angle);
         let [l, t, r, b] = area;
         let ((nx, ny), tangent, offset, from, to) = match n {
@@ -707,6 +792,7 @@ impl<'a> Search<'a> {
             at: offset,
             turn: 0.0,
             coverage: 0.0,
+            seen: 0.0,
             step: 0.0,
             middle: (0.0, 0.0),
             line: (offset, 0.0),
@@ -754,12 +840,18 @@ impl<'a> Search<'a> {
             peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
             hits.extend(peaks.iter().take(3).map(|p| (*q, p.1, index, p.0)));
         }
+        out.seen = seen as f32 * (length - 2.0 * skip) / count as f32;
         // The end of the glass hides the rest of the object
-        if seen * 4 < count || self.at_border(n, angle, area) {
+        let hidden = if partly {
+            out.seen < 40.0 * self.mm
+        } else {
+            seen * 4 < count || self.at_border(n, angle, area)
+        };
+        if hidden {
             out.kind = Kind::Glass;
             return out;
         }
-        let Some((a, slope, used)) = line(&hits, count, slope, 1.4) else {
+        let Some((a, slope, used)) = line(&hits, count, if partly { seen } else { count }, slope, 1.4) else {
             return out;
         };
         let middle = f32::midpoint(from, to);
@@ -1070,8 +1162,14 @@ fn hull(points: &[Point]) -> Vec<Point> {
 
 /// Straight line `d = a + b * q` that most samples agree on, and which samples those are.
 ///
-/// Hits are position, distance, number of the sample and strength.
-fn line(hits: &[(f32, f32, usize, f32)], count: usize, slope: f32, near: f32) -> Option<(f32, f32, Vec<bool>)> {
+/// Hits are position, distance, number of the sample and strength. `visible` of `count` samples lie on the glass.
+fn line(
+    hits: &[(f32, f32, usize, f32)],
+    count: usize,
+    visible: usize,
+    slope: f32,
+    near: f32,
+) -> Option<(f32, f32, Vec<bool>)> {
     if hits.len() < 12 {
         return None;
     }
@@ -1104,7 +1202,7 @@ fn line(hits: &[(f32, f32, usize, f32)], count: usize, slope: f32, near: f32) ->
         ) else {
             continue;
         };
-        if p.2.abs_diff(r.2) * 5 < count {
+        if p.2.abs_diff(r.2) * 5 < visible {
             continue;
         }
         let b = (r.1 - p.1) / (r.0 - p.0);

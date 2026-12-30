@@ -15,6 +15,8 @@ enum Look {
     Photo,
     /// Table with an outer frame, printed on the sheet
     Table,
+    /// Text inside of a printed frame close to the rim
+    Form,
 }
 
 #[derive(Clone, Copy)]
@@ -62,9 +64,20 @@ impl Thing {
 
     /// Ink at a place of the object, 0 to 1
     fn ink(&self, a: f32, b: f32) -> f32 {
+        if self.look == Look::Form {
+            let (r, z) = (self.w - 10.0, self.h - 10.0);
+            let inside = a > 9.8 && a < r + 0.2 && b > 9.8 && b < z + 0.2;
+            let frame = inside && (a < 10.2 || a > r - 0.2 || b < 10.2 || b > z - 0.2);
+            let text = Thing {
+                look: Look::Text,
+                ..*self
+            }
+            .ink(a, b);
+            return if frame { 1.0 } else { text };
+        }
         let line = |v: f32, at: f32| ((0.25 - (v - at).abs()) * 6.0 + 0.5).clamp(0.0, 1.0);
         match self.look {
-            Look::Empty => 0.0,
+            Look::Empty | Look::Form => 0.0,
             Look::Text => {
                 let edge = (self.w.min(self.h) * 0.12).max(3.0);
                 let row = (b - edge) % 6.0;
@@ -95,6 +108,8 @@ struct Scene {
     lid: [f32; 3],
     /// Darkness of a broad shadow from the left
     side_shadow: f32,
+    /// How much darker the lid is towards the left and top
+    lid_shadow: f32,
     /// Width of a dark strip on the right in millimetres
     strip: f32,
     dust: usize,
@@ -106,6 +121,7 @@ fn scene(things: Vec<Thing>) -> Scene {
         things,
         lid: LID,
         side_shadow: 0.0,
+        lid_shadow: 0.0,
         strip: 0.0,
         dust: 25,
         dpi: DPI,
@@ -135,7 +151,7 @@ impl Scene {
             .collect();
         let mut i = RgbImage::from_fn(w, h, |px, py| {
             let (x, y) = ((px as f32 + 0.5) / mm, (py as f32 + 0.5) / mm);
-            let mut c = self.lid;
+            let mut c = self.lid.map(|v| v - self.lid_shadow * (-x.min(y) / 30.0).exp());
             for t in &self.things {
                 let (a, b) = t.local(x, y);
                 let wave = t.torn * (a * 1.7).sin() * (a * 0.6).cos();
@@ -627,4 +643,34 @@ fn a_jpeg_shrunk_by_windows_matches_the_full_picture() {
         imaging::decode_reduced(&jpeg[..jpeg.len() / 9], 480).is_ok()
             == imaging::decode(&jpeg[..jpeg.len() / 9]).is_ok()
     );
+}
+
+/// Seen on a real scan: white paper and lid are both overexposed, so only a trace of the rim is left, and the printed
+/// frame is the most prominent rectangle.
+#[test]
+fn crooked_form_keeps_its_margins() {
+    for angle in [-13.0, -8.4, -5.0, 3.0, 8.4, 12.0] {
+        let t = Thing {
+            x: 105.0 + angle * 0.4,
+            y: 149.0,
+            w: 210.0,
+            h: 297.0,
+            angle,
+            colour: [285.0; 3],
+            look: Look::Form,
+            shadow: [60.0, 60.0, 45.0, 50.0],
+            ..Thing::default()
+        };
+        let mut s = scene(vec![t]);
+        s.lid = [285.0; 3];
+        s.lid_shadow = 45.0;
+        let (_, c) = s.look();
+        let e = errors(&t, &c);
+        println!("form {angle}: {e:?} {c:?}");
+        assert!(e.0 < 0.2, "{angle}: {c:?}");
+        // Either exactly the sheet, or no frame at all, but never the printed one
+        assert!(c.crop.is_none() || e.1 < 1.0 && e.2 < 1.0, "{angle}: {e:?} {c:?}");
+        // Beyond that the glass shows too little of the rim
+        assert!(c.found || angle.abs() > 10.0, "{angle}: {c:?}");
+    }
 }

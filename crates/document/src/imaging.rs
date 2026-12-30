@@ -611,10 +611,10 @@ fn skew(dark: &[(f32, f32)], h: u32) -> f32 {
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map_or(0.0, |b| b.1)
     };
-    let coarse = best(0.0, 0.5, 16);
+    let coarse = best(0.0, 0.5, 30);
     let fine = best(coarse, 0.1, 6);
     // Only suggest a correction if it is visible and clearly better than leaving the page alone
-    if fine.abs() < 0.25 || fine.abs() > 7.9 || score(fine) < score(0.0) * 1.15 {
+    if fine.abs() < 0.25 || fine.abs() > 14.9 || score(fine) < score(0.0) * 1.15 {
         0.0
     } else {
         fine

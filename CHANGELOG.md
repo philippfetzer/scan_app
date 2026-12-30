@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Fixed
+
+- A sheet as large as the glass is now also straightened if it lies more than 8 degrees crooked, and cut to exactly A4 or Letter. A printed frame on the page is not mistaken for its rim.
+
 ## [1.0.0] - 2026-12-30
 
 The first release: everything the Epson ET-2950 can do over the network, in one small Windows app.
