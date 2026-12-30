@@ -57,7 +57,7 @@ The printer offers `Print-Job`, `Create-Job`, `Send-Document`, `Cancel-Job` and 
 
 1. The printer searches the network with an SLPv2 request for `NetScanMonitor-agent` to the multicast address 239.255.255.253, UDP port 2968. The PC answers with the name to show on the panel.
 2. After the button press the printer sends `POST /PushScan` to TCP port 2968 of the PC. `PushScanIDIn` contains the chosen target: `01` for JPEG, `02` for PDF, `04` for preview.
-3. The printer then waits for Epson's own scan software and rejects eSCL jobs with 503 for about 31 seconds.
+3. The printer then waits for Epson's own scan software and rejects eSCL jobs with 503 for about 31 seconds. Whether its state over eSCL, IPP or port 1865 shows this waiting has not been recorded, so Me.Scan cannot tell a real button press from a forged one.
 
 A short session on port 1865 ends this waiting time. Every packet starts with `IS`:
 

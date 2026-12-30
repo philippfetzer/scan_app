@@ -8,12 +8,16 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 - Printing can be cancelled while pages are still being sent, and the app shows what the printer is doing in the meantime.
 - The licences of all libraries are part of the installation.
+- Me.Scan warns if a device with a different certificate takes the place of the printer that was disconnected. The settings show the beginning of the certificate's fingerprint.
 
 ### Changed
 
 - Me.Scan asks before it closes while something is running or not saved yet, also during an update.
 - Pages are no longer added to a PDF if that would remove its restrictions or its second password.
 - Hands-free scanning stops after a blank page.
+- Disconnecting the printer also switches off scanning from the printer.
+- The search for printers says if several printers or unusually many devices answer.
+- Scans started at the printer: 30 in a row, then one per minute.
 - Clearer and more consistent texts in all ten languages. Percentages follow the Windows region.
 
 ### Fixed
@@ -36,6 +40,8 @@ Printing and the printer
 - A cancelled copy is no longer printed.
 - A short network drop during a scan no longer starts a second scan.
 - The printer is found again even if another device has taken its old address, and forged replies can no longer hide it.
+- Silent devices in the network no longer keep the app from finding the printer again.
+- Other devices can no longer flood the screen with notices about the button on the printer, or hide the notice about a scan.
 - Away from home the tray searches for the printer less often.
 - Warnings about ink and the maintenance box are no longer repeated when a reply gets lost, and notices for the button on the printer appear in time.
 
