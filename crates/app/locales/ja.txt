@@ -74,6 +74,7 @@ close-waiting = すべて終わると Me.Scan は自動で閉じます。
 scan-next = 次のページをスキャン
 sessions = スキャン一覧
 sessions-none = まだ何もありません。原稿をガラス面に置き、「スキャン」を選んでください。
+sessions-more = さらに表示
 session-from = {time} のスキャン
 session-name = 名前
 pages = ページ数: {n}

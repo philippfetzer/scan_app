@@ -254,6 +254,49 @@ fn merged_files_run_and_carry_nothing() {
     assert!(!pdf::inspect(&data, None).unwrap().active);
 }
 
+/// Some viewers take the dictionary of a stream wherever a dictionary is expected, and few files describe an attached
+/// file as the standard wants it.
+#[test]
+fn unusual_objects_hide_nothing() {
+    let stream = |entries: &str| format!("<<{entries}/Length 1>>stream\nx\nendstream");
+    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>";
+    let link = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]\
+                /Annots[<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/A 4 0 R>>]>>";
+    let cases = [
+        ("/OpenAction 4 0 R", page, stream("/S/JavaScript/JS(RUNME)")),
+        ("", link, stream("/S/Launch/F(RUNME)")),
+        ("/AcroForm 4 0 R", page, stream("/Fields[]/XFA(RUNME)")),
+        ("/Names 4 0 R", page, stream("/JavaScript<</Names[(RUNME)5 0 R]>>")),
+        ("/AF[4 0 R]", page, "<</EF<</F 5 0 R>>>>".into()),
+        ("/AF[4 0 R]", page, "<</Type/FileSpec/Desc(a)/EF<</UF 5 0 R>>>>".into()),
+        ("/AF[4 0 R]", page, "<</Type/Filespec/F(x)/EF 6 0 R>>".into()),
+    ];
+    for (entry, page_object, hidden) in cases {
+        let catalog = format!("<</Type/Catalog/Pages 2 0 R{entry}>>");
+        let old = raw(&[
+            (1, &catalog),
+            TREE,
+            (3, page_object),
+            (4, &hidden),
+            (5, "<</Length 5>>stream\nRUNME\nendstream"),
+            (6, "<</F 5 0 R>>"),
+        ]);
+        assert!(pdf::inspect(&old, None).unwrap().active, "{entry} {hidden}");
+        let new = pdf::append(&old, None, vec![self::page()], false).unwrap();
+        let all = format!("{:?}", Document::load_mem(&new).unwrap().objects);
+        let content = Document::load_mem(&new).unwrap().objects.into_values().any(|o| {
+            o.as_stream().is_ok_and(|s| {
+                has(
+                    &s.decompressed_content().unwrap_or_else(|_| s.content.clone()),
+                    b"RUNME",
+                )
+            })
+        });
+        assert!(!all.contains("RUNME") && !content, "{entry} {hidden}");
+        assert!(!pdf::inspect(&new, None).unwrap().active);
+    }
+}
+
 #[test]
 fn object_numbers_at_the_limit_do_no_harm() {
     let catalog = (1, "<</Type/Catalog/Pages 2 0 R>>");

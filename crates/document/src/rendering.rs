@@ -62,11 +62,16 @@ impl Tiff {
         Some(pages)
     }
 
+    /// Where the file says at which place its first page is described
+    fn start(link: &[u8]) -> usize {
+        if link.len() == 8 { 8 } else { 4 }
+    }
+
     /// The image library only reads the first page, so that is where the file is made to point.
     fn page(&self, n: u32) -> Result<RgbImage> {
         let mut data = self.data.borrow_mut();
         let page = self.pages.get(n as usize).ok_or(Error::NotFound)?;
-        let start = if page.len() == 8 { 8 } else { 4 };
+        let start = Self::start(page);
         data.get_mut(start..start + page.len())
             .ok_or(Error::Image)?
             .copy_from_slice(page);
@@ -100,11 +105,17 @@ impl Source {
             .any(|w| w == b"%PDF-")
         {
             let pages = Tiff::pages(&data).ok_or(Error::Image)?;
-            return Ok(if pages.len() > 1 {
+            // The only page may come after a preview, and then it is not the first one in the file
+            let simple = match pages.as_slice() {
+                [] => true,
+                [page] => data.get(Tiff::start(page)..).is_some_and(|d| d.starts_with(page)),
+                _ => false,
+            };
+            return Ok(if simple {
+                Self::Image(Box::new(imaging::decode(&data)?))
+            } else {
                 let data = RefCell::new(data);
                 Self::Tiff(Tiff { data, pages })
-            } else {
-                Self::Image(Box::new(imaging::decode(&data)?))
             });
         }
         // Windows cannot open every kind of encryption, so it gets the content without protection, in memory only

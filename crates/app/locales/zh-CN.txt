@@ -74,6 +74,7 @@ close-waiting = 全部完成后，Me.Scan 会自动关闭。
 scan-next = 扫描下一页
 sessions = 您的扫描件
 sessions-none = 这里还没有内容。请将页面放在玻璃板上，然后选择“扫描”。
+sessions-more = 显示更多
 session-from = {time} 的扫描件
 session-name = 名称
 pages = 页数：{n}

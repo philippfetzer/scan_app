@@ -161,6 +161,30 @@ fn removing_leaves_no_folder_behind() {
 }
 
 #[test]
+fn an_open_folder_does_not_stop_the_removal() {
+    let f = Folder::new("open");
+    let t = f.target();
+    install::install(&t, &archive::sample("1"), SHORT).unwrap();
+    // A console in this folder
+    let mut console = std::process::Command::new("cmd")
+        .args(["/d", "/k"])
+        .current_dir(&t)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let r = install::remove(&t, false, SHORT);
+    let left = fs::read_dir(&t).map(Iterator::count);
+    console.kill().unwrap();
+    console.wait().unwrap();
+    r.unwrap();
+    assert_eq!(left.unwrap(), 0, "the folder is in use, but empty");
+    // The next installation takes it over
+    install::install(&t, &archive::sample("2"), SHORT).unwrap();
+    assert!(version(&t) == "2" && alone(&f));
+}
+
+#[test]
 fn foreign_files_stay() {
     let f = Folder::new("letters");
     let (t, old) = (f.target(), f.0.join("Me.Scan.old"));

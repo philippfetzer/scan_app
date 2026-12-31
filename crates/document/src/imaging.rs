@@ -543,12 +543,13 @@ impl Background {
             (f as u32, (f as u32 + 1).min(n - 1), f.fract())
         };
         let columns: Vec<_> = (0..w).map(|x| split(x, tw)).collect();
-        for (y, row) in i.enumerate_rows_mut() {
-            let (y0, y1, fy) = split(y, th);
-            for ((_, _, p), (x0, x1, fx)) in row.zip(&columns) {
+        let (line, effort) = (w as usize * 3, w as usize * i.height() as usize);
+        in_rows(i, line, effort, |y, line| {
+            let (y0, y1, fy) = split(y as u32, th);
+            for (p, (x0, x1, fx)) in line.as_chunks_mut::<3>().0.iter_mut().zip(&columns) {
                 let q = [(*x0, y0), (*x1, y0), (*x0, y1), (*x1, y1)].map(|(x, y)| self.tiles.get_pixel(x, y).0);
                 let [a, b, c, d] = q;
-                for (k, v) in p.0.iter_mut().enumerate() {
+                for (k, v) in p.iter_mut().enumerate() {
                     let g = |t: [u8; 3]| t.get(k).map_or(255.0, |v| f32::from(*v));
                     let paper = (g(a) * (1.0 - fx) + g(b) * fx) * (1.0 - fy) + (g(c) * (1.0 - fx) + g(d) * fx) * fy;
                     // Never brighten more than threefold, otherwise dark pictures turn into noise
@@ -561,27 +562,41 @@ impl Background {
                     };
                 }
             }
-        }
+        });
     }
 }
 
 /// Removes single black pixels without neighbours.
+///
+/// Remembers only the rows around the current one as they were, because a page at 1200 dpi has more than 400 MB.
 fn remove_specks(i: &mut RgbImage) {
-    let old = i.clone();
     let (w, h) = i.dimensions();
+    if w == 0 {
+        return;
+    }
+    // Which pixels of a row are black, with a white one at both ends
+    let black = |i: &RgbImage, y: u32, row: &mut Vec<bool>| {
+        row.clear();
+        row.push(false);
+        match i.rows().nth(y as usize) {
+            Some(pixels) => row.extend(pixels.map(|p| p.0[0] == 0)),
+            None => row.resize(w as usize + 1, false),
+        }
+        row.push(false);
+    };
+    let (mut above, mut here, mut below) = (vec![false; w as usize + 2], Vec::new(), Vec::new());
+    black(i, 0, &mut here);
     for y in 0..h {
-        for x in 0..w {
-            if old.get_pixel(x, y).0[0] != 0 {
-                continue;
-            }
-            let near = (y.saturating_sub(1)..=(y + 1).min(h - 1))
-                .flat_map(|b| (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |a| (a, b)))
-                .filter(|(a, b)| old.get_pixel(*a, *b).0[0] == 0)
-                .count();
-            if near <= 2 {
+        black(i, y + 1, &mut below);
+        let near = above.windows(3).zip(here.windows(3)).zip(below.windows(3));
+        for (x, ((a, b), c)) in (0..w).zip(near) {
+            let count = || a.iter().chain(b).chain(c).filter(|v| **v).count();
+            if b.get(1) == Some(&true) && count() <= 2 {
                 i.put_pixel(x, y, Rgb([255; 3]));
             }
         }
+        std::mem::swap(&mut above, &mut here);
+        std::mem::swap(&mut here, &mut below);
     }
 }
 
@@ -828,6 +843,34 @@ mod tests {
         let out = render(i, &s, true);
         assert!(out.pixels().all(|p| p.0 == [0; 3] || p.0[0] > 240));
         assert_eq!(out.get_pixel(150, 150).0, [0; 3]);
+    }
+
+    #[test]
+    fn only_lonely_pixels_are_removed() {
+        // Every pixel sees the unchanged neighbours, also at the border
+        let slow = |i: &RgbImage| {
+            RgbImage::from_fn(i.width(), i.height(), |x, y| {
+                let near = (y.saturating_sub(1)..=y + 1)
+                    .flat_map(|b| (x.saturating_sub(1)..=x + 1).map(move |a| (a, b)))
+                    .filter(|(a, b)| i.get_pixel_checked(*a, *b).is_some_and(|p| p.0[0] == 0))
+                    .count();
+                let p = *i.get_pixel(x, y);
+                if p.0[0] == 0 && near <= 2 { Rgb([255; 3]) } else { p }
+            })
+        };
+        let mut seed = 1u32;
+        for (w, h) in [(1, 1), (1, 40), (40, 1), (2, 2), (61, 47)] {
+            for share in [3, 6, 12] {
+                let mut i = RgbImage::from_fn(w, h, |_, _| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    Rgb([if (seed >> 16).is_multiple_of(share) { 0 } else { 255 }; 3])
+                });
+                let expected = slow(&i);
+                remove_specks(&mut i);
+                assert!(i == expected, "{w} x {h}, {share}");
+            }
+        }
+        remove_specks(&mut RgbImage::new(0, 0));
     }
 
     #[test]

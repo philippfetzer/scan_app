@@ -232,6 +232,17 @@ impl Simulator {
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
+
+    /// Acts as soon as this many bytes of a job have arrived. A fixed pause would be too short on a busy PC.
+    pub fn when_sending(&self, bytes: usize, action: impl FnOnce() + Send + 'static) {
+        let state = self.state.clone();
+        std::thread::spawn(move || {
+            while state.lock().unwrap().sending < bytes {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            action();
+        });
+    }
 }
 
 fn identity(a: &Certificate) -> Identity {

@@ -104,16 +104,17 @@ fn cancel_stops_a_job_that_is_still_being_sent() {
     let n = Simulator::new();
     n.state().hold_at = Some(STOP_AT);
     n.state().cancel_delay = 2;
-    let (cancel, mut seen) = (CancelToken::new(), Vec::new());
-    let c = cancel.clone();
-    later(500, move || c.cancel());
-    let start = Instant::now();
-    assert_eq!(
-        print_with(&n, &cancel, false, &mut |s| seen.push(s)),
-        Ok(JobState::Cancelled)
-    );
-    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
-    assert!(seen.contains(&JobState::Running), "real state while sending");
+    let (cancel, mut cancelled) = (CancelToken::new(), None);
+    let result = print_with(&n, &cancel, false, &mut |s| {
+        // The real state is known while the data is still on its way
+        if s == JobState::Running && n.state().sending >= STOP_AT {
+            cancelled.get_or_insert_with(Instant::now);
+            cancel.cancel();
+        }
+    });
+    assert_eq!(result, Ok(JobState::Cancelled));
+    let time = cancelled.expect("real state while sending").elapsed();
+    assert!(time < Duration::from_secs(4), "{time:?}");
     let l = n.state();
     assert!(l.job_cancelled && l.printed.is_empty() && !l.job_open);
     assert!(l.sending < 2_000_000, "{} bytes", l.sending);
@@ -126,7 +127,7 @@ fn cancel_without_confirmation_is_unknown() {
     n.state().cancel_refusals = usize::MAX;
     let cancel = CancelToken::new();
     let c = cancel.clone();
-    later(200, move || c.cancel());
+    n.when_sending(STOP_AT, move || c.cancel());
     assert_eq!(print_with(&n, &cancel, false, &mut |_| ()), Err(Error::ReplyLost));
 }
 
@@ -190,7 +191,7 @@ fn cancelling_without_a_job_number_is_honest() {
     n.state().hold_at = Some(STOP_AT);
     let cancel = CancelToken::new();
     let c = cancel.clone();
-    later(200, move || c.cancel());
+    n.when_sending(STOP_AT, move || c.cancel());
     let start = Instant::now();
     assert_eq!(print_with(&n, &cancel, false, &mut |_| ()), Err(Error::ReplyLost));
     assert!(start.elapsed() < Duration::from_secs(2), "sending goes on");
@@ -249,18 +250,21 @@ fn waits_for_paper_and_says_so() {
     n.state().ipp = status(3, "none");
     n.state().hold_at = Some(STOP_AT);
     let m = n.clone();
-    later(300, move || m.state().ipp = status(3, "media-empty-report"));
-    let m = n.clone();
-    later(2500, move || {
-        m.state().ipp = status(3, "none");
-        m.state().hold_at = None;
+    n.when_sending(STOP_AT, move || m.state().ipp = status(3, "media-empty-report"));
+    let mut stopped = false;
+    let result = print_with(&n, &CancelToken::new(), false, &mut |s| {
+        if s == JobState::Stopped && !stopped {
+            stopped = true;
+            // Somebody takes longer to add paper than the printer may be silent otherwise
+            let m = n.clone();
+            later(2 * TIMES.silence.as_millis() as u64, move || {
+                m.state().ipp = status(3, "none");
+                m.state().hold_at = None;
+            });
+        }
     });
-    let mut seen = Vec::new();
-    assert_eq!(
-        print_with(&n, &CancelToken::new(), false, &mut |s| seen.push(s)),
-        Ok(JobState::Done)
-    );
-    assert!(seen.contains(&JobState::Stopped));
+    assert_eq!(result, Ok(JobState::Done));
+    assert!(stopped);
     assert_eq!(n.state().printed.len(), 1);
 }
 

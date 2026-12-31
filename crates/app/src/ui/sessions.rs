@@ -8,10 +8,24 @@ use document::session::{Page, Summary};
 pub struct Covers {
     ready: std::collections::HashMap<String, (Page, Option<EncodedImage>)>,
     loading: bool,
+    /// Sessions in the list beyond the first [`SHOWN`]
+    more: usize,
+}
+
+/// Every tile costs time whenever the page is drawn, and the list grows for years.
+const SHOWN: usize = 48;
+
+impl Covers {
+    /// Number of sessions in the list
+    pub fn most(&self) -> usize {
+        SHOWN + self.more
+    }
 }
 
 pub enum Cover {
     Loaded(String, Box<Page>, Option<EncodedImage>),
+    /// Show more of the list
+    More,
 }
 
 impl Main {
@@ -19,7 +33,7 @@ impl Main {
     fn visible(&self) -> usize {
         match self.tab {
             Tab::Home => 4,
-            Tab::Scan if self.editor.is_none() => 48,
+            Tab::Scan if self.editor.is_none() => self.covers.most(),
             _ => 0,
         }
     }
@@ -45,7 +59,10 @@ impl Main {
     }
 
     pub(super) fn covered(&mut self, m: Cover, c: &Ctx) {
-        let Cover::Loaded(id, page, picture) = m;
+        let Cover::Loaded(id, page, picture) = m else {
+            self.covers.more += SHOWN;
+            return self.load_covers(c);
+        };
         self.covers.loading = false;
         self.covers.ready.insert(id, (*page, picture));
         self.covers
