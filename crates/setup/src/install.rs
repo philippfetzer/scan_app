@@ -103,8 +103,14 @@ fn is_complete(folder: &Path) -> bool {
 
 /// Deletes our files. Foreign ones move to `rescue`, without it they stay, and so does the folder.
 fn clear(folder: &Path, rescue: Option<&Path>, keep: Option<&str>) -> Result<()> {
+    let folders = clear_files(folder, rescue, keep)?;
+    clear_folders(&folders)
+}
+
+/// Returns the folders that may be empty now, the innermost first.
+fn clear_files(folder: &Path, rescue: Option<&Path>, keep: Option<&str>) -> Result<Vec<PathBuf>> {
     if look(folder)? == Found::Nothing {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut c = content(folder)?;
     if let Some(to) = rescue {
@@ -122,8 +128,16 @@ fn clear(folder: &Path, rescue: Option<&Path>, keep: Option<&str>) -> Result<()>
     for name in c.ours.iter().filter(|p| !keep.is_some_and(|k| is(p, k))) {
         retry(|| fs::remove_file(folder.join(name)))?;
     }
-    for name in c.folders.iter().map(|n| folder.join(n)).chain([folder.into()]) {
-        match retry(|| fs::remove_dir(&name)) {
+    Ok(c.folders
+        .iter()
+        .map(|n| folder.join(n))
+        .chain([folder.into()])
+        .collect())
+}
+
+fn clear_folders(folders: &[PathBuf]) -> Result<()> {
+    for name in folders {
+        match retry(|| fs::remove_dir(name)) {
             Err(e) if e.kind() != ErrorKind::DirectoryNotEmpty => return Err(e),
             _ => {}
         }
@@ -213,7 +227,9 @@ pub fn remove(target: &Path, keep_remover: bool, patience: Duration) -> Result<(
     system::step_out();
     if look(target)? != Found::Nothing {
         system::close(target, patience)?;
-        clear(target, None, keep_remover.then_some(REMOVER))?;
+        let folders = clear_files(target, None, keep_remover.then_some(REMOVER))?;
+        // Without its files the version is gone. An empty folder that somebody has open must not stop the rest.
+        let _ = clear_folders(&folders);
     }
     for kind in ["old", "new"] {
         let _ = clear(&beside(target, kind), None, None);

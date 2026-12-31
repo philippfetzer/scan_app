@@ -133,7 +133,8 @@ pub enum Msg {
     Reload,
     Size(WindowSize),
     Refresh,
-    Condition(Result<Condition, printer::Error>),
+    /// With the number of the check
+    Condition(u64, Result<Condition, printer::Error>),
     CloseNotice,
     NoticeAction,
     Dialog(ContentDialogResult),
@@ -209,6 +210,8 @@ struct Main {
     /// Text why the printer cannot be reached
     trouble: Option<String>,
     checking: bool,
+    /// Number of the latest check. An older one may still be about the former printer.
+    check: u64,
     notice: Option<Notice>,
     dialog: Option<Dialog>,
     /// Goes on after the question about an unconfirmed frame
@@ -335,21 +338,7 @@ impl Main {
             Msg::Request(r) => self.request(&r, c),
             Msg::Size(s) => self.size = s,
             Msg::Refresh => self.refresh(c),
-            Msg::Condition(r) => {
-                self.checking = false;
-                match r {
-                    Ok(s) => {
-                        self.condition = Some(s);
-                        self.trouble = None;
-                        // The address may have changed
-                        if let Ok(s) = Settings::try_load() {
-                            self.settings.printer = s.printer;
-                        }
-                        self.tell_repaired();
-                    }
-                    Err(e) => self.trouble = Some(i18n::printer_error(&e)),
-                }
-            }
+            Msg::Condition(check, r) => self.checked(check, r),
             Msg::CloseNotice => self.notice = None,
             Msg::NoticeAction => match self.notice.take().and_then(|n| n.action) {
                 Some(Action::Undo) => self.edit(editor::Edit::Undo, c),
@@ -428,8 +417,9 @@ impl Main {
                     self.fail(i18n::document_error(&err));
                 }
             }
+            // Not `flush`: that would examine new pages a second time and hold up the window
             Msg::Save => {
-                if let Some(Err(e)) = self.editor.as_mut().map(Editor::flush) {
+                if let Some(Err(e)) = self.editor.as_mut().map(Editor::write) {
                     self.fail(i18n::document_error(&e));
                 }
             }
@@ -709,6 +699,7 @@ impl Main {
     fn connect(&mut self, p: Paired, c: &Ctx) {
         self.say(InfoBarSeverity::Success, tf("pair-done", &[("code", &p.code())]), None);
         self.settings.printer = Some(p);
+        self.forget_condition();
         self.save_settings();
         shell::start(&["--tray"]);
         self.refresh(c);
@@ -719,11 +710,40 @@ impl Main {
             return;
         }
         self.checking = true;
-        c.spawn_background(|_| {
-            careful(Msg::Condition(printer_broken()), || {
-                Msg::Condition(machine::condition(&CancelToken::new()))
+        let check = ticket();
+        self.check = check;
+        c.spawn_background(move |_| {
+            careful(Msg::Condition(check, printer_broken()), || {
+                Msg::Condition(check, machine::condition(&CancelToken::new()))
             })
         });
+    }
+
+    fn checked(&mut self, check: u64, r: Result<Condition, printer::Error>) {
+        if check != self.check {
+            return;
+        }
+        self.checking = false;
+        match r {
+            Ok(s) => {
+                self.condition = Some(s);
+                self.trouble = None;
+                // The address may have changed
+                if let Ok(s) = Settings::try_load() {
+                    self.settings.printer = s.printer;
+                }
+                self.tell_repaired();
+            }
+            Err(e) => self.trouble = Some(i18n::printer_error(&e)),
+        }
+    }
+
+    /// Another printer or none: what is known no longer counts, nor does the check that is still running.
+    fn forget_condition(&mut self) {
+        self.condition = None;
+        self.trouble = None;
+        self.checking = false;
+        self.check = ticket();
     }
 
     fn reload_sessions(&mut self) {
@@ -1081,8 +1101,7 @@ impl Main {
             Some(Dialog::Replace(p)) if yes => self.connect(p, c),
             Some(Dialog::Unpair) if yes => {
                 self.settings.disconnect();
-                self.condition = None;
-                self.trouble = None;
+                self.forget_condition();
                 self.found = None;
                 self.save_settings();
                 self.tab = Tab::Home;
@@ -1108,6 +1127,7 @@ impl Component for Main {
             condition: None,
             trouble: None,
             checking: false,
+            check: 0,
             notice: None,
             dialog: None,
             after: None,

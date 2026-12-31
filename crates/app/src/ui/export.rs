@@ -108,8 +108,9 @@ impl Main {
         c.spawn_background(move |_| {
             careful(Msg::Export(Box::new(|_| {})), || {
                 let found = (|| {
-                    let first = set.pages.first()?;
-                    let words = document::recognition::recognise(&set.finished(first).ok()?, &language?).ok()?;
+                    // Without a language there is no reason to draw the page
+                    let (first, language) = (set.pages.first()?, language?);
+                    let words = document::recognition::recognise(&set.finished(first).ok()?, &language).ok()?;
                     Some(out::name_suggestions(&words))
                 })()
                 .unwrap_or_default();

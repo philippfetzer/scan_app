@@ -74,6 +74,7 @@ close-waiting = 모든 작업이 끝나면 Me.Scan이 닫힙니다.
 scan-next = 다음 페이지 스캔
 sessions = 내 스캔
 sessions-none = 아직 없습니다. 유리 위에 페이지를 놓고 “스캔”을 선택하세요.
+sessions-more = 더 보기
 session-from = {time} 스캔
 session-name = 이름
 pages = 페이지: {n}

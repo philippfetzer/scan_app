@@ -74,6 +74,7 @@ close-waiting = Me.Scan schließt sich, sobald alles fertig ist.
 scan-next = Nächste Seite scannen
 sessions = Deine Scans
 sessions-none = Noch nichts da. Lege eine Seite auf das Glas und wähle „Scannen“.
+sessions-more = Mehr anzeigen
 session-from = Scan vom {time}
 session-name = Name
 pages = Seiten: {n}

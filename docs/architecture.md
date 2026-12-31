@@ -55,7 +55,7 @@ Data is stored in `%LOCALAPPDATA%\Me.Scan`. Set `MESCAN_DATA` to use another fol
 
 `document::detect::examine_scan` looks at a reduced copy of a new scan and suggests an angle, a frame and extra room around the page. It gets the real length of the glass, so A4 and Letter are told apart. The result is stored as normal steps, so it can be undone and the original stays untouched.
 
-This happens after the scan was stored. If it fails, the page stays as it was scanned. Until it is done the editor shows no preview, and saving, printing or editing the page finishes it first. It never replaces steps that the user has set.
+This happens after the scan was stored. If it fails, the page stays as it was scanned. Until it is done the editor shows no preview, and saving, printing or editing the page finishes it first. It never replaces steps that the user has set. Later the user can switch straightening and cropping on and off separately, and each one keeps the other: a frame is carried over to the new angle.
 
 - An object is only accepted if real edges are visible on its sides. Printed frames, bars and pictures on a page are turned down, also if text or anything else lies around a picture. After choosing "photo" or "receipt" the frame is cut anyway.
 - The further a page would be turned, the more parallel lines have to agree, about two plus one per degree. The rims of a sheet count as well. A slanted signature or drawing turns nothing.

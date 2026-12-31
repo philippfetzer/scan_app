@@ -38,7 +38,7 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 - Recovery or migration of legacy masks requires explicit review before printing or exporting.
 
 - Redacting overwrites the pixels of the scan before anything is calculated from them. A JPEG spreads traces of hidden text over the blocks around it, so blocks that touch a black area get the colour of the paper. In colour scans the rim is up to 8 pixels wide, and the colours around it are evened out a little further. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear. The size and place of a black area remain visible and can hint at what was there.
-- Adding pages to a PDF removes scripts, actions that start programs or open files, attached files and everything that no page refers to. Ordinary web links and links inside the document stay. Me.Scan says so before.
+- Adding pages to a PDF removes scripts, actions that start programs or open files, attached files and everything that no page refers to. This also applies if they are stored in an unusual way that only some viewers accept. Ordinary web links and links inside the document stay. Me.Scan says so before.
 - Exported JPEGs, and PDFs in the best quality, contain the picture as the printer sent it, but no comments, properties or other data around it.
 - Password protection uses AES-256 only. Passwords are neither stored nor logged.
 - Logs and notifications contain no document names, text or passwords.

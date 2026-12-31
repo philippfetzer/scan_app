@@ -137,11 +137,6 @@ impl Source {
         }
     }
 
-    /// The latest release if it is newer than `current`
-    pub fn check(&self, current: &str) -> Result<Option<Manifest>, Error> {
-        Ok(Some(self.latest()?).filter(|m| is_newer(&m.version, current)))
-    }
-
     /// The release that GitHub calls the latest one. Its signature is checked, its age is not.
     pub fn latest(&self) -> Result<Manifest, Error> {
         let get = |name: &str| {

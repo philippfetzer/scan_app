@@ -74,6 +74,7 @@ close-waiting = Me.Scan se fermera dès que tout sera terminé.
 scan-next = Numériser la page suivante
 sessions = Vos numérisations
 sessions-none = Rien pour l’instant. Posez une page sur la vitre et choisissez « Numériser ».
+sessions-more = Afficher plus
 session-from = Numérisation du {time}
 session-name = Nom
 pages = Pages : {n}
