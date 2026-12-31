@@ -24,6 +24,7 @@ fn main_state(label: &str) -> (Main, Store) {
         condition: None,
         trouble: None,
         checking: false,
+        check: 0,
         notice: None,
         dialog: None,
         after: None,
@@ -82,6 +83,22 @@ fn late_success_must_not_delete_b() {
     let exists = st.open(&id).is_ok();
     std::fs::remove_dir_all(st.folder()).unwrap();
     assert!(exists, "B was removed when A completed");
+}
+#[test]
+fn a_late_answer_of_the_former_printer_does_not_count() {
+    let (mut m, st) = main_state("former");
+    (m.checking, m.check) = (true, ticket());
+    let old = m.check;
+    m.forget_condition();
+    assert!(!m.checking, "the new printer is asked at once");
+    (m.checking, m.check) = (true, ticket());
+    let new = m.check;
+    m.checked(old, Err(printer::Error::Unreachable));
+    assert!(m.checking && m.trouble.is_none());
+    m.checked(new, Err(printer::Error::Unreachable));
+    assert!(!m.checking && m.trouble.is_some());
+    drop(m);
+    std::fs::remove_dir_all(st.folder()).unwrap();
 }
 #[test]
 fn page_added_during_export_must_survive() {

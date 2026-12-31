@@ -74,6 +74,7 @@ close-waiting = Me.Scan se cerrará cuando todo haya terminado.
 scan-next = Escanear la página siguiente
 sessions = Sus escaneos
 sessions-none = Aún no hay nada. Coloque una página sobre el cristal y elija «Escanear».
+sessions-more = Mostrar más
 session-from = Escaneo del {time}
 session-name = Nombre
 pages = Páginas: {n}

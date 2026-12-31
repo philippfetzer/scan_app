@@ -69,14 +69,19 @@ fn server(m: &Manifest, signer: &SigningKey, setup: &[u8]) -> String {
     serve(files)
 }
 
+/// The latest release if it is newer than `current`
+fn check(source: &Source, current: &str) -> Result<Option<Manifest>, Error> {
+    Ok(Some(source.latest()?).filter(|m| is_newer(&m.version, current)))
+}
+
 #[test]
 fn a_new_release_is_found_and_downloaded() {
     let (signer, public) = key(7);
     let setup = vec![42; 300_000];
     let source = Source::new(&server(&release("1.2.0", &setup), &signer, &setup), &[&public]);
-    assert_eq!(source.check("1.2.0"), Ok(None));
-    assert_eq!(source.check("1.10.0"), Ok(None), "an older release is never offered");
-    let found = source.check("1.1.9").unwrap().unwrap();
+    assert_eq!(check(&source, "1.2.0"), Ok(None));
+    assert_eq!(check(&source, "1.10.0"), Ok(None), "an older release is never offered");
+    let found = check(&source, "1.1.9").unwrap().unwrap();
     let folder = folder("good");
     let ready = source.download(&found, &folder).unwrap();
     assert_eq!(std::fs::read(&ready.path).unwrap(), setup);
@@ -105,7 +110,7 @@ fn a_link_that_is_turned_does_not_lead_to_another_file() {
         std::fs::create_dir_all(f.join("update")).unwrap();
     }
     turn(&real);
-    let found = source.check("1.0.0").unwrap().unwrap();
+    let found = check(&source, "1.0.0").unwrap().unwrap();
     let ready = source.download(&found, &link.join("update")).unwrap();
     let name = ready.path.file_name().unwrap();
     std::fs::write(other.join("update").join(name), b"evil").unwrap();
@@ -124,12 +129,12 @@ fn wrong_signatures_and_changed_files_are_refused() {
     let setup = vec![1; 5000];
     let m = release("2.0.0", &setup);
     assert_eq!(
-        Source::new(&server(&m, &signer, &setup), &[&other]).check("1.0.0"),
+        check(&Source::new(&server(&m, &signer, &setup), &[&other]), "1.0.0"),
         Err(Error::Untrusted)
     );
     for changed in [vec![2; 5000], vec![1; 4999], vec![1; 5001]] {
         let source = Source::new(&server(&m, &signer, &changed), &[&other, &public]);
-        let found = source.check("1.0.0").unwrap().unwrap();
+        let found = check(&source, "1.0.0").unwrap().unwrap();
         let folder = folder(&format!("bad-{}-{}", changed.len(), changed[0]));
         assert_eq!(source.download(&found, &folder).err(), Some(Error::Untrusted));
         assert!(!folder.exists());
@@ -162,15 +167,15 @@ fn a_signed_list_cannot_name_other_places() {
 fn no_release_and_no_network() {
     let (_, public) = key(7);
     assert_eq!(
-        Source::new(&serve(BTreeMap::new()), &[&public]).check("1.0.0"),
+        check(&Source::new(&serve(BTreeMap::new()), &[&public]), "1.0.0"),
         Err(Error::Offline)
     );
     assert_eq!(
-        Source::new("http://127.0.0.1:9/r", &[&public]).check("1.0.0"),
+        check(&Source::new("http://127.0.0.1:9/r", &[&public]), "1.0.0"),
         Err(Error::Offline)
     );
     assert_eq!(
-        Source::new("http://example.com/r", &[&public]).check("1.0.0"),
+        check(&Source::new("http://example.com/r", &[&public]), "1.0.0"),
         Err(Error::Offline)
     );
 }

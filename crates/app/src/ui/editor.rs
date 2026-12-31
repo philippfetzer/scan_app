@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config::Profile,
-    correct::{self, Wish},
+    correct::{self, Switch, Wish},
     format,
 };
 use document::{
@@ -36,16 +36,16 @@ pub enum Edit {
     Release,
     Nudge(Grip, f32, f32),
     HandsFree(bool),
-    /// Straighten and cut to size: on, off or as it is
-    Correct(Option<bool>, Option<bool>),
+    /// Straighten or cut to size
+    Correct(Switch),
     Original(bool),
     Zoom(f64),
     /// The newest picture is on screen, the one below can go
     Opened,
     Previewed(u64, u64, String, Option<Preview>),
     Thumb(u64, String, Steps, Vec<u8>),
-    /// A new page was examined in the background
-    Examined(u64, String, Found),
+    /// A new page was examined in the background. Comes with the reduced scan, so the preview need not read it again.
+    Examined(u64, String, Found, Option<Arc<image::RgbImage>>),
 }
 
 pub struct Preview {
@@ -144,6 +144,11 @@ impl Editor {
         self.shown
             .as_ref()
             .is_some_and(|s| s.number == self.generation && self.page().is_some_and(|p| p.id == s.page))
+    }
+
+    /// Reduced original of this page, if it is the one that is loaded
+    fn base_of(&self, page: &str) -> Option<Arc<image::RgbImage>> {
+        self.base.as_ref().filter(|b| b.0 == page).map(|b| b.1.clone())
     }
 
     pub fn page(&self) -> Option<&Page> {
@@ -284,7 +289,8 @@ impl Editor {
         self.write()
     }
 
-    fn write(&mut self) -> document::Result<()> {
+    /// Stores the changes so far. New pages that are still being examined follow with their own result.
+    pub fn write(&mut self) -> document::Result<()> {
         if self.dirty {
             self.session.touch()?;
             self.dirty = false;
@@ -324,9 +330,10 @@ impl Editor {
             let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
             let (id, dpi, wish) = (p.id.clone(), p.dpi, target.wish);
             c.spawn_background(move |_| {
-                careful(Msg::Edit(Edit::Examined(instance, id.clone(), None)), || {
-                    let found = store.original(&session, &id).ok().and_then(|j| wish.examine(&j, dpi));
-                    Msg::Edit(Edit::Examined(instance, id, found))
+                careful(Msg::Edit(Edit::Examined(instance, id.clone(), None, None)), || {
+                    let look = store.original(&session, &id).ok().and_then(|j| wish.look(&j, dpi));
+                    let (found, base) = look.map(|(f, b)| (f, Arc::new(b))).unzip();
+                    Msg::Edit(Edit::Examined(instance, id, found, base))
                 })
             });
         }
@@ -377,7 +384,7 @@ impl Editor {
             };
         }
         self.running = true;
-        let base = self.base.as_ref().filter(|b| b.0 == p.id).map(|b| b.1.clone());
+        let base = self.base_of(&p.id);
         let instance = self.instance;
         let (generation, store, session, crop) = (
             self.generation,
@@ -389,7 +396,10 @@ impl Editor {
             let work = || -> document::Result<Preview> {
                 let base = match base {
                     Some(b) => b,
-                    None => Arc::new(imaging::decode_reduced(&store.original(&session, &p.id)?, 1600)?),
+                    None => Arc::new(imaging::decode_reduced(
+                        &store.original(&session, &p.id)?,
+                        correct::REDUCED,
+                    )?),
                 };
                 let i = imaging::render(hidden((*base).clone(), &p), &p.steps, crop);
                 let size = i.dimensions();
@@ -417,7 +427,7 @@ impl Editor {
             return;
         };
         self.loading_thumb = true;
-        let base = self.base.as_ref().filter(|b| b.0 == p.id).map(|b| b.1.clone());
+        let base = self.base_of(&p.id);
         let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
         c.spawn_background(move |_| {
             let jpeg = careful(document_broken(), || match base {
@@ -724,7 +734,7 @@ impl Main {
             Edit::HandsFree(on) => {
                 e.hands_free = on;
                 if !on {
-                    e.countdown = None;
+                    e.stop_timer();
                 }
             }
             Edit::Original(on) => {
@@ -734,19 +744,17 @@ impl Main {
                 }
             }
             Edit::Zoom(z) => e.zoom = z.clamp(1.0, 4.0),
-            Edit::Correct(straight, crop) => {
-                let base = e.base.as_ref().map(|b| b.1.clone());
+            Edit::Correct(what) => {
+                // The picture of another page may still be loaded
+                let base = e.page().and_then(|p| e.base_of(&p.id));
+                let on = matches!(what, Switch::Straighten(true) | Switch::Crop(true));
                 let n = e.selected;
-                let Some((p, base)) = e.session.data.pages.get_mut(n).zip(base) else {
+                let Some(p) = e.session.data.pages.get_mut(n).filter(|_| !on || base.is_some()) else {
                     return;
                 };
                 let old = p.steps.clone();
-                let long = correct::long_edge(p.width, p.height, p.dpi);
-                let straight = straight.unwrap_or(old.angle != 0.0);
-                let cut = crop.unwrap_or(old.crop.is_some());
-                correct::again(&mut p.steps, &base, long, straight, cut);
-                if crop == Some(true) && p.steps.crop.is_none() {
-                    p.steps = old;
+                let done = correct::switch(p, what, base.as_deref());
+                if !done && what == Switch::Crop(true) {
                     self.say(InfoBarSeverity::Informational, t("auto-none"), None);
                 } else if p.steps != old {
                     e.original = false;
@@ -794,13 +802,14 @@ impl Main {
                 }
                 e.thumbnails(c);
             }
-            Edit::Examined(instance, id, found) => {
+            Edit::Examined(instance, id, found, base) => {
                 if e.instance != instance {
                     return;
                 }
                 e.examined(&id, found);
                 problem = e.write().err();
                 if e.page().is_some_and(|p| p.id == id) {
+                    e.base = base.map(|b| (id, b)).or(e.base.take());
                     e.refresh(c);
                 } else {
                     e.thumbnails(c);
@@ -927,7 +936,17 @@ impl Main {
             v.push(faint(t("sessions-none")).into());
         } else {
             let columns = (self.page_width() / 230.0).floor().clamp(2.0, 4.0) as usize;
-            v.push(self.session_grid(columns, usize::MAX, 136.0, k));
+            let most = self.covers.most();
+            v.push(self.session_grid(columns, most, 136.0, k));
+            if self.sessions.len() > most {
+                v.push(
+                    Button::new()
+                        .content(t("sessions-more"))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .on_click(k.callback(|()| Msg::Cover(sessions::Cover::More)))
+                        .into(),
+                );
+            }
         }
         page(self.page_width(), v)
     }
@@ -1274,6 +1293,8 @@ impl Main {
             ];
             let locked = !s.redact.is_empty();
             let already = s.angle == 0.0 && p.skew == 0.0;
+            // Switching something on needs the picture of this page
+            let loaded = e.base_of(&p.id).is_some();
             v.push(section(t("auto-corrected"), Border::new()));
             v.push(
                 group(vec![
@@ -1290,9 +1311,9 @@ impl Main {
                         small_switch(
                             t("auto-straighten"),
                             s.angle != 0.0 || already,
-                            k.callback(|on: bool| Msg::Edit(Edit::Correct(Some(on), None))),
+                            k.callback(|on: bool| Msg::Edit(Edit::Correct(Switch::Straighten(on)))),
                         )
-                        .is_enabled(!locked && !already),
+                        .is_enabled(!locked && !already && (loaded || s.angle != 0.0)),
                     ),
                     line(
                         "\u{e9a6}",
@@ -1301,9 +1322,9 @@ impl Main {
                         small_switch(
                             t("auto-crop"),
                             s.crop.is_some(),
-                            k.callback(|on: bool| Msg::Edit(Edit::Correct(None, Some(on)))),
+                            k.callback(|on: bool| Msg::Edit(Edit::Correct(Switch::Crop(on)))),
                         )
-                        .is_enabled(!locked),
+                        .is_enabled(!locked && (loaded || s.crop.is_some())),
                     ),
                 ])
                 .into(),

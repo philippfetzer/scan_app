@@ -341,7 +341,7 @@ struct Keeper {
     events: SyncSender<PushEvent>,
     service: Option<(PushService, printer::Printer, String)>,
     /// Known problems with their severity, so that each one is announced only when it gets worse
-    known: BTreeMap<String, u8>,
+    known: Known,
     port_reported: bool,
 }
 
@@ -497,18 +497,46 @@ impl Keeper {
         }
     }
 
+    fn tip(&self, text: String) {
+        if let Ok(mut tip) = TIP.lock() {
+            *tip = text;
+        }
+        post(self.window);
+    }
+
+    fn remember(&mut self, now: Known) {
+        if now != self.known {
+            self.known = now;
+            if let Ok(t) = serde_json::to_vec(&self.known) {
+                let _ = document::files::replace(&Self::file(), &t);
+            }
+        }
+    }
+
     fn poll(&mut self) -> bool {
+        // Settings that cannot be read say nothing about the printer
+        let Ok(settings) = Settings::try_load() else {
+            return false;
+        };
+        let printer = settings.printer.map(|p| p.fingerprint).unwrap_or_default();
+        if self.known.printer != printer {
+            self.tip(String::new());
+            self.remember(Known {
+                printer,
+                ..Known::default()
+            });
+        }
+        if self.known.printer.is_empty() {
+            return false;
+        }
         let Ok(c) = device::condition(&CancelToken::new()) else {
             return false;
         };
-        if let Ok(mut tip) = TIP.lock() {
-            *tip = summary(&c);
-        }
-        post(self.window);
+        self.tip(summary(&c));
         let found = problems(&c);
         let worse: Vec<&(String, u8, String)> = found
             .iter()
-            .filter(|(k, level, _)| self.known.get(k).is_none_or(|old| level > old))
+            .filter(|(k, level, _)| self.known.problems.get(k).is_none_or(|old| level > old))
             .collect();
         if Settings::load().warnings
             && let Some(text) = worse.iter().map(|p| p.2.as_str()).reduce(|a, _| a)
@@ -520,15 +548,20 @@ impl Keeper {
             };
             notify(self.window, About::Other, t("warning-title"), &all, "device");
         }
-        let now = still_known(&self.known, &found, &c);
-        if now != self.known {
-            self.known = now;
-            if let Ok(t) = serde_json::to_vec(&self.known) {
-                let _ = document::files::replace(&Self::file(), &t);
-            }
-        }
+        self.remember(Known {
+            printer: self.known.printer.clone(),
+            problems: still_known(&self.known.problems, &found, &c),
+        });
         true
     }
+}
+
+/// What the user has been told already, and about which printer
+#[derive(Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Known {
+    /// Fingerprint of its certificate, empty without a printer
+    printer: String,
+    problems: BTreeMap<String, u8>,
 }
 
 fn longer(pause: Duration) -> Duration {

@@ -15,18 +15,6 @@ pub(crate) fn is_staged(name: &str) -> bool {
     name.starts_with(STAGED) && name.ends_with(".part")
 }
 
-/// Writes a new file and forces it to disk. Fails if the file already exists.
-pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let r = f.write_all(data).and_then(|()| f.sync_all());
-    if let Err(e) = r {
-        drop(f);
-        let _ = fs::remove_file(path);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
 // Only clean up a file we created ourselves. Never infer ownership from a name.
 struct Pending(PathBuf, bool);
 impl Drop for Pending {

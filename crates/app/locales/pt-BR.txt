@@ -74,6 +74,7 @@ close-waiting = O Me.Scan será fechado assim que tudo terminar.
 scan-next = Digitalizar a próxima página
 sessions = Suas digitalizações
 sessions-none = Ainda não há nada aqui. Coloque uma página no vidro e escolha “Digitalizar”.
+sessions-more = Mostrar mais
 session-from = Digitalização de {time}
 session-name = Nome
 pages = Páginas: {n}

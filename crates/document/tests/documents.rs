@@ -323,6 +323,12 @@ fn every_page_of_a_tiff_is_printed() {
         }
         assert!(s.sheet(3, (50, 50)).is_err());
         assert_eq!(open(&tiff(big_endian, &[(200, false)])).unwrap().pages().unwrap(), 1);
+        // The preview comes first
+        for pages in [&[(90, true), (20, false)][..], &[(90, true), (20, false), (90, true)]] {
+            let s = open(&tiff(big_endian, pages)).unwrap();
+            assert_eq!(s.pages().unwrap(), 1);
+            assert_eq!(s.sheet(0, (50, 50)).unwrap().get_pixel(25, 25).0, [20; 3]);
+        }
         // The rest is missing: better nothing than only a part
         let whole = tiff(big_endian, &[(200, false), (20, false)]);
         assert!(open(&whole[..190]).is_err());

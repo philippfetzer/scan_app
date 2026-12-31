@@ -4,6 +4,38 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-31
+
+Corrections and faster pages after a second review and security audit.
+
+### Changed
+
+- Cleaning up pages is several times faster, for the preview, for saving and for printing. At 1200 dpi this used to take seconds per page.
+- A new page appears sooner, and the window no longer stops for a moment if something is changed right after a scan.
+- Removing specks from black and white pages needs far less memory.
+- The list of scans starts with the latest 48. “Show more” brings the next ones.
+
+### Fixed
+
+- “Straighten” and “Cut to size” no longer use the picture of the page shown before if another page was just selected.
+- Switching one of these two corrections on or off keeps the other one, also if it was set by hand.
+- A TIFF file that starts with a small preview is printed with its real page.
+- After another printer was connected, the state, ink levels and warnings of the former one no longer appear.
+- Removing Me.Scan also finishes if its folder is open in another program.
+- No notice about a blank page appears any more after continuous scanning was switched off.
+
+### Security
+
+- Adding pages to a PDF also removes scripts, actions that start programs, and attached files that are stored in an unusual way, and says so before.
+
+### Known issues
+
+- Printing, copying and cancelling were tested against a simulated printer. On paper, only the prototype was tried.
+- After it was connected with version 1.0.0, the printer may answer the button on the printer about 30 seconds late. Switching the printer off and on once helps.
+- Other devices in the same network can still imitate a press of the button on the printer. The page then stays on this PC, and a notice appears.
+- Text recognition is not available for Hindi.
+- The button on the printer needs a network that Windows treats as private.
+
 ## [1.0.2] - 2026-12-30
 
 This version repairs updating from inside the app.
@@ -127,7 +159,8 @@ The first release: everything the Epson ET-2950 can do over the network, in one 
 - The button on the printer needs a network that Windows treats as private.
 - The x64 version on an ARM64 PC can crash while closing after it has drawn a PDF. Use the ARM64 version there.
 
-[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.2...dev
+[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.3...dev
+[1.0.3]: https://github.com/philippfetzer/scan_app/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/philippfetzer/scan_app/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/philippfetzer/scan_app/releases/tag/v1.0.0

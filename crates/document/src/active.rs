@@ -2,6 +2,15 @@
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::HashSet;
 
+/// Some viewers take the dictionary of a stream wherever a dictionary is expected.
+fn dictionary(o: &Object) -> Option<&Dictionary> {
+    match o {
+        Object::Dictionary(d) => Some(d),
+        Object::Stream(s) => Some(&s.dict),
+        _ => None,
+    }
+}
+
 /// Text or name behind a value, wherever it is stored
 fn word<'a>(doc: &'a Document, d: &'a Dictionary, key: &[u8]) -> &'a [u8] {
     match d.get(key).and_then(|v| doc.dereference(v)).map(|v| v.1) {
@@ -46,15 +55,28 @@ fn is_unwanted(doc: &Document, d: &Dictionary) -> bool {
     action || (note && d.has(b"Rect"))
 }
 
-/// Description of a file, with the file itself inside
+/// Description of a file, with the file itself inside. Only the content counts: the type is often missing or misspelt,
+/// and a picture may be called `EF` as well.
 fn has_file(doc: &Document, d: &Dictionary) -> bool {
-    let name = |key: &[u8]| matches!(d.get(key).and_then(|v| doc.dereference(v)), Ok((_, Object::String(..))));
-    d.has(b"EF") && (matches!(word(doc, d, b"Type"), b"Filespec" | b"F") || name(b"F") || name(b"UF"))
+    let files = d.get(b"EF").and_then(|v| doc.dereference(v)).ok();
+    let Some(files) = files.and_then(|v| dictionary(v.1)) else {
+        return false;
+    };
+    let is_file = |key: &[u8]| {
+        matches!(
+            files.get(key).and_then(|v| doc.dereference(v)),
+            Ok((_, Object::Stream(_)))
+        )
+    };
+    [&b"F"[..], b"UF", b"DOS", b"Mac", b"Unix"].into_iter().any(is_file)
 }
 
 /// Everything unwanted that is stored on its own. References may lead over several stations.
 fn search(doc: &Document) -> HashSet<ObjectId> {
-    let unwanted = |o| matches!(doc.dereference(o), Ok((_, Object::Dictionary(d))) if is_unwanted(doc, d));
+    let unwanted = |o| {
+        let d = doc.dereference(o).ok().and_then(|v| dictionary(v.1));
+        d.is_some_and(|d| is_unwanted(doc, d))
+    };
     let found = doc.objects.iter().filter(|(_, o)| unwanted(o));
     found.map(|(id, _)| *id).collect()
 }
@@ -111,7 +133,11 @@ fn clear_dictionary(
 fn entry<'a>(doc: &'a mut Document, key: &[u8]) -> Option<&'a mut Dictionary> {
     let id = doc.dereference(doc.catalog().ok()?.get(key).ok()?).ok()?.0;
     match id {
-        Some(id) => doc.get_dictionary_mut(id).ok(),
+        Some(id) => match doc.objects.get_mut(&id)? {
+            Object::Dictionary(d) => Some(d),
+            Object::Stream(s) => Some(&mut s.dict),
+            _ => None,
+        },
         None => doc.catalog_mut().ok()?.get_mut(key).ok()?.as_dict_mut().ok(),
     }
 }

@@ -74,6 +74,7 @@ close-waiting = सब पूरा होते ही Me.Scan बंद हो
 scan-next = अगला पृष्ठ स्कैन करें
 sessions = आपके स्कैन
 sessions-none = यहाँ अभी कुछ नहीं है। काँच पर पृष्ठ रखें और “स्कैन करें” चुनें।
+sessions-more = और दिखाएँ
 session-from = {time} का स्कैन
 session-name = नाम
 pages = पृष्ठ: {n}

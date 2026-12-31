@@ -107,7 +107,8 @@ pub fn from_suggestions(
             if cancel.is_cancelled() {
                 stop.cancel();
             }
-            std::thread::sleep(Duration::from_millis(10));
+            // The tray waits here again and again while the printer is off
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     })?;
