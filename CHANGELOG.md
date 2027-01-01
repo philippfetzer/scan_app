@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [1.0.4] - 2027-01-01
+
+Me.Scan now recovers more interrupted scans, protects redactions in previews and checks that the file you print is the one you previewed.
+
 ### Fixed
 
 - The first scan from the printer can be recovered after power loss even if it still has a temporary name and the session has no index yet. Automatic deletion stops when a late scan or an unfamiliar entry is present.
@@ -17,6 +21,14 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 - Turning a page upside down reuses its image buffer. Text recognition, previews and switching tabs do less work and use less memory.
 - Settings, session indexes and scan files have size limits. Oversized files stay on disk.
+
+### Known issues
+
+- Printing, copying and cancelling were tested against a simulated printer. On paper, only the prototype was tried.
+- After pairing with version 1.0.0, the printer may respond to its panel button about 30 seconds late. Switching the printer off and on once helps.
+- Other devices on the same network can imitate a press of the panel button. The page stays on this PC and Me.Scan shows a notification.
+- Text recognition is unavailable for Hindi.
+- The panel button requires a network that Windows treats as private.
 
 ## [1.0.3] - 2026-12-31
 
@@ -173,7 +185,8 @@ The first release: everything the Epson ET-2950 can do over the network, in one 
 - The button on the printer needs a network that Windows treats as private.
 - The x64 version on an ARM64 PC can crash while closing after it has drawn a PDF. Use the ARM64 version there.
 
-[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.3...dev
+[Unreleased]: https://github.com/philippfetzer/scan_app/compare/v1.0.4...dev
+[1.0.4]: https://github.com/philippfetzer/scan_app/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/philippfetzer/scan_app/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/philippfetzer/scan_app/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/philippfetzer/scan_app/compare/v1.0.0...v1.0.1
