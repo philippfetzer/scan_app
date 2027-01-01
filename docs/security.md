@@ -30,12 +30,14 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 - Everything that reads replies of the printer is fuzzed, see [`examples/fuzz.rs`](../crates/printer/examples/fuzz.rs). The same is done with PDFs and pictures, see [`examples/parsers.rs`](../crates/document/examples/parsers.rs). Drawing PDFs is up to Windows and not part of this.
 - A small PDF can unpack to more than any PC holds. A second process of Me.Scan therefore reads a PDF before pages are added to it, or before it is printed with a password. Windows limits its memory to 512 MB and five times the size of the file, and it gets a minute at most. Only what it survives is read by the app itself.
 - Pictures with more than 150 million pixels are refused before they are decoded.
+- File reads check the opened handle and limit the bytes read. The limits are 500 MiB for printing, 128 MiB for a PDF being extended, 300 MiB per stored scan, 16 MiB per session index, 1 MiB for update state and 256 KiB for settings.
 
 ## Documents
 
 - Editable sessions keep the unmodified JPEGs, including removed pages. Protect the session directory and any synchronised target folder accordingly. Deleting a session does not erase exported files.
 - A PDF password applies only to that PDF. Automatic panel exports are unprotected. Merging creates a separate copy and keeps the selected PDF intact. PDFs with restrictions or a second password are not merged, because the copy would lose them.
 - Recovery or migration of legacy masks requires explicit review before printing or exporting.
+- The overview hides covers until that review is complete. A cached cover must match the first page and its current editing steps.
 
 - Redacting overwrites the pixels of the scan before anything is calculated from them. A JPEG spreads traces of hidden text over the blocks around it, so blocks that touch a black area get the colour of the paper. In colour scans the rim is up to 8 pixels wide, and the colours around it are evened out a little further. Text recognition runs afterwards on the redacted image, so the hidden text cannot reappear. The size and place of a black area remain visible and can hint at what was there.
 - Adding pages to a PDF removes scripts, actions that start programs or open files, attached files and everything that no page refers to. This also applies if they are stored in an unusual way that only some viewers accept. Ordinary web links and links inside the document stay. Me.Scan says so before.
@@ -47,6 +49,7 @@ What Me.Scan protects, how, and where the limits are. To report a problem see [S
 
 - The list of files of a release is signed with an Ed25519 key that is not stored on GitHub. The app knows the public key and a spare one, and installs nothing without a valid signature, size and checksum. See [releasing](releasing.md#updates).
 - An older list with a valid signature is refused as soon as the app has seen a newer one. Apps that have not seen it can be kept in the dark by whoever controls the GitHub account. That is why the settings show the day of the latest known release and whether the search still works. The first download is only as safe as the GitHub account.
+- The window and the tray lock the update record while changing it. Checking and downloading require a readable record that can be saved. If the record is damaged, preserve it for diagnosis and use a verified manual installer until it is repaired. Removing the record also removes the remembered highest version.
 - The installer asks for administrator rights once. It loads libraries only from the Windows folder, never from the download folder, and does not trust environment variables for any path.
 - It checks its whole content before it changes anything. The previous version stays until the new one is complete, and it comes back if a step fails.
 - The app is asked to close and never killed. If it is still scanning, or open for another signed-in user, nothing is installed.

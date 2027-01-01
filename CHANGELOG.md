@@ -4,6 +4,20 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Fixed
+
+- The first scan from the printer can be recovered after power loss even if it still has a temporary name and the session has no index yet. Automatic deletion stops when a late scan or an unfamiliar entry is present.
+- Redacting a page clears the old preview. The overview hides covers awaiting recovery review and rejects outdated thumbnails.
+- Closing or updating the app still waits for an export after the user has left its form. Cancelling during preparation also stops the first print copy.
+- Print waits for a valid current preview and stops if the selected file has changed. Broken TIFF page lists are rejected and a preview inside a BigTIFF is skipped correctly.
+- The tray and the window preserve each other's update information. A damaged or unwritable update record blocks the download.
+- Suggested file names skip impossible calendar dates.
+
+### Changed
+
+- Turning a page upside down reuses its image buffer. Text recognition, previews and switching tabs do less work and use less memory.
+- Settings, session indexes and scan files have size limits. Oversized files stay on disk.
+
 ## [1.0.3] - 2026-12-31
 
 Corrections and faster pages after a second review and security audit.

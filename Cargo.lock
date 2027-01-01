@@ -513,6 +513,7 @@ dependencies = [
  "printer",
  "serde",
  "serde_json",
+ "sha2",
  "update",
  "windows",
  "windows-reactor",

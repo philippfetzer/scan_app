@@ -16,6 +16,21 @@ pub struct Covers {
 const SHOWN: usize = 48;
 
 impl Covers {
+    fn current(&self, s: &Summary) -> Option<&Option<EncodedImage>> {
+        let (page, picture) = self.ready.get(&s.id)?;
+        (s.first.as_ref() == Some(page)).then_some(picture)
+    }
+
+    pub(super) fn retain_current(&mut self, sessions: &[Summary]) {
+        let visible: std::collections::HashMap<_, _> = sessions
+            .iter()
+            .take(self.most())
+            .filter_map(|s| Some((&s.id, s.first.as_ref()?)))
+            .collect();
+        self.ready
+            .retain(|id, (page, _)| visible.get(id).copied() == Some(page));
+    }
+
     /// Number of sessions in the list
     pub fn most(&self) -> usize {
         SHOWN + self.more
@@ -28,11 +43,42 @@ pub enum Cover {
     More,
 }
 
+#[test]
+fn a_redaction_invalidates_cached_and_in_flight_covers() {
+    let (mut m, st) = super::review_checks::main_state("cover");
+    m.reload_sessions();
+    let id = m.sessions[0].id.clone();
+    let page = m.sessions[0].first.clone().unwrap();
+    let old = || {
+        Cover::Loaded(
+            id.clone(),
+            Box::new(page.clone()),
+            Some(EncodedImage::from_static(b"old")),
+        )
+    };
+    m.covered(old());
+    assert!(m.covers.current(&m.sessions[0]).is_some());
+    let s = &mut m.editor.as_mut().unwrap().session;
+    s.data.pages[0].steps.redact.push([0., 0., 1., 1.]);
+    s.touch().unwrap();
+    m.reload_sessions();
+    m.covered(old());
+    assert!(m.covers.ready.is_empty());
+    drop(m);
+    std::fs::remove_dir_all(st.folder()).unwrap();
+}
+
 impl Main {
     /// Number of sessions the current page shows
     fn visible(&self) -> usize {
         match self.tab {
-            Tab::Home => 4,
+            Tab::Home if self.settings.printer.is_some() => {
+                if self.page_width() < 700.0 {
+                    3
+                } else {
+                    4
+                }
+            }
             Tab::Scan if self.editor.is_none() => self.covers.most(),
             _ => 0,
         }
@@ -44,8 +90,7 @@ impl Main {
         };
         let next = self.sessions.iter().take(self.visible()).find_map(|s| {
             let p = s.first.as_ref()?;
-            let known = self.covers.ready.get(&s.id).is_some_and(|k| k.0 == *p);
-            (!known).then(|| (s.id.clone(), p.clone()))
+            self.covers.current(s).is_none().then(|| (s.id.clone(), p.clone()))
         });
         let Some((id, p)) = next else { return };
         self.covers.loading = true;
@@ -58,17 +103,20 @@ impl Main {
         });
     }
 
-    pub(super) fn covered(&mut self, m: Cover, c: &Ctx) {
+    pub(super) fn covered(&mut self, m: Cover) {
         let Cover::Loaded(id, page, picture) = m else {
             self.covers.more += SHOWN;
-            return self.load_covers(c);
+            return;
         };
         self.covers.loading = false;
-        self.covers.ready.insert(id, (*page, picture));
-        self.covers
-            .ready
-            .retain(|id, _| self.sessions.iter().any(|s| s.id == *id));
-        self.load_covers(c);
+        if self
+            .sessions
+            .iter()
+            .take(self.covers.most())
+            .any(|s| s.id == id && s.first.as_ref() == Some(&page))
+        {
+            self.covers.ready.insert(id, (*page, picture));
+        }
     }
 
     pub(super) fn session_grid(&self, columns: usize, most: usize, height: f64, k: &ViewContext<Self>) -> View {
@@ -112,7 +160,7 @@ impl Main {
         } else {
             one_line(&info)
         };
-        let picture: View = match self.covers.ready.get(&s.id).and_then(|c| c.1.clone()) {
+        let picture: View = match self.covers.current(s).and_then(Clone::clone) {
             Some(i) => Image::new()
                 .source_data(i)
                 .stretch(Stretch::Uniform)

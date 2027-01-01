@@ -1,7 +1,7 @@
 //! New versions: a quiet look once a day, installing only when the user asks for it.
 use crate::{config, shell};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use update::{Error, Manifest, Ready, Source, is_newer};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -37,16 +37,33 @@ fn folder() -> PathBuf {
 
 impl State {
     pub fn load() -> Self {
-        std::fs::read(file())
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default()
+        Self::read(&file()).unwrap_or_default()
     }
 
-    fn save(&self) {
-        if let Ok(d) = serde_json::to_vec(self) {
-            let _ = document::files::replace(&file(), &d);
+    fn read(path: &Path) -> Result<Self, Error> {
+        match document::files::read_limited(path, 1 << 20) {
+            Ok(d) => serde_json::from_slice(&d).map_err(|_| Error::Storage),
+            Err(document::Error::NotFound) => Ok(Self::default()),
+            Err(_) => Err(Error::Storage),
         }
+    }
+
+    // The tray and the window can finish in either order. Never write a stale highest
+    // version back, or accept a download before its version is safely on disk.
+    fn modify<T>(path: &Path, change: impl FnOnce(&mut Self) -> T) -> Result<T, Error> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|_| Error::Storage)?;
+        lock.lock().map_err(|_| Error::Storage)?;
+        let mut state = Self::read(path)?;
+        let result = change(&mut state);
+        let data = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
+        document::files::replace(path, &data).map_err(|_| Error::Storage)?;
+        Ok(result)
     }
 
     /// Version to offer, unless the user skipped it
@@ -70,25 +87,25 @@ impl State {
 
     /// Last time the search worked, if that was weeks ago. Somebody may be holding back new releases.
     pub fn silent_since(&self, now: i64) -> Option<i64> {
-        (self.seen > 0 && now - self.seen > 30 * DAY).then_some(self.seen)
+        (self.seen > 0 && now.saturating_sub(self.seen) > 30 * DAY).then_some(self.seen)
     }
 
     fn due(&self, now: i64) -> bool {
         // A clock that was set back must not stop the search for years
-        !(0..DAY).contains(&(now - self.checked))
+        !(0..DAY).contains(&now.saturating_sub(self.checked))
     }
 }
 
 /// Asks for the latest release and remembers the answer. `None` if this is the latest one.
 fn latest(source: &Source) -> Result<Option<Manifest>, Error> {
     let r = source.latest();
-    let mut s = State::load();
-    if r != Err(Error::Offline) {
-        s.checked = document::session::now();
+    if r == Err(Error::Offline) {
+        return Err(Error::Offline);
     }
-    let r = r.and_then(|m| s.accept(m));
-    s.save();
-    r
+    State::modify(&file(), |s| {
+        s.checked = document::session::now();
+        r.and_then(|m| s.accept(m))
+    })?
 }
 
 pub fn check() -> Result<Option<String>, Error> {
@@ -104,15 +121,14 @@ pub fn run_quietly() -> i32 {
     if r == Err(Error::Untrusted) {
         println!("{UNTRUSTED}");
     }
-    if r.is_ok() {
-        let mut s = State::load();
-        if let Some(v) = s.offer().map(str::to_owned)
-            && s.announced != v
-        {
-            println!("{v}");
-            s.announced = v;
-            s.save();
-        }
+    if r.is_ok()
+        && let Ok(Some(v)) = State::modify(&file(), |s| {
+            let v = s.offer().filter(|v| *v != s.announced)?.to_owned();
+            s.announced.clone_from(&v);
+            Some(v)
+        })
+    {
+        println!("{v}");
     }
     0
 }
@@ -121,10 +137,8 @@ pub fn is_due() -> bool {
     config::Settings::load().updates && State::load().due(document::session::now())
 }
 
-pub fn skip() {
-    let mut s = State::load();
-    s.skipped.clone_from(&s.version);
-    s.save();
+pub fn skip(version: &str) -> Result<(), Error> {
+    State::modify(&file(), |s| version.clone_into(&mut s.skipped))
 }
 
 /// Downloads and checks the installer.
@@ -146,26 +160,59 @@ pub fn install(ready: &Ready) -> Result<(), Error> {
 
 /// The session that the new version will open
 pub fn reopen(session: Option<&str>) {
-    let mut s = State::load();
-    s.reopen = session.unwrap_or_default().into();
-    s.save();
+    if State::modify(&file(), |s| s.reopen = session.unwrap_or_default().into()).is_err() {
+        config::log("could not save the session for reopening");
+    }
 }
 
 /// Clears up after an update and returns the session that was open before.
 pub fn finished() -> Option<String> {
     let _ = std::fs::remove_dir_all(folder());
-    let mut s = State::load();
-    if s.reopen.is_empty() {
+    if State::load().reopen.is_empty() {
         return None;
     }
-    let session = std::mem::take(&mut s.reopen);
-    s.save();
-    Some(session)
+    State::modify(&file(), |s| std::mem::take(&mut s.reopen))
+        .ok()
+        .filter(|id| !id.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_changes_keep_the_highest_version_and_unreadable_state() {
+        let folder = std::env::temp_dir().join(format!("mescan-update-state-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("update.json");
+        let accept = |n| {
+            State::modify(&path, |s| {
+                s.accept(Manifest {
+                    version: format!("999.0.{n}"),
+                    released: 1,
+                    files: Default::default(),
+                })
+            })
+            .unwrap()
+        };
+        std::thread::scope(|scope| {
+            for n in 1..=8 {
+                let accept = &accept;
+                scope.spawn(move || {
+                    let _ = accept(n);
+                });
+            }
+            scope.spawn(|| State::modify(&path, |s| s.reopen = "session".into()).unwrap());
+        });
+        assert_eq!(accept(7), Err(Error::Untrusted));
+        let s = State::read(&path).unwrap();
+        assert_eq!(s.highest, "999.0.8");
+        assert_eq!(s.reopen, "session");
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(State::modify(&path, |s| s.reopen.clear()), Err(Error::Storage));
+        assert_eq!(std::fs::read(path).unwrap(), b"{");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn offers_and_intervals() {
         let mut s = State {
@@ -179,6 +226,8 @@ mod tests {
         s.version = CURRENT.into();
         assert_eq!(s.offer(), None);
         assert!(!s.due(10 * DAY + 1) && s.due(11 * DAY) && s.due(9 * DAY));
+        s.checked = i64::MIN;
+        assert!(s.due(i64::MAX));
     }
 
     #[test]

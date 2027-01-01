@@ -125,6 +125,8 @@ fn backup(path: &Path) -> PathBuf {
     path.with_extension("backup.json")
 }
 
+const MAX_SETTINGS: u64 = 256 << 10;
+
 fn parse(bytes: &[u8]) -> Option<Settings> {
     // A list would be read as settings without names
     let v: Value = serde_json::from_slice(bytes).ok().filter(Value::is_object)?;
@@ -140,6 +142,7 @@ fn values(bytes: &[u8]) -> Option<serde_json::Map<String, Value>> {
     object(bytes).or_else(|| {
         let commas = bytes.iter().enumerate().rev().filter(|(_, b)| **b == b',');
         commas
+            .take(64)
             .map(|(n, _)| bytes.get(..n).unwrap_or_default())
             .find_map(|head| {
                 // The end may be missing inside of the printer
@@ -193,13 +196,23 @@ impl Settings {
     /// The settings, and whether the file was damaged. A file that cannot be read at all is an error: nobody may
     /// take that for "no printer".
     fn read(path: &Path) -> document::Result<(Self, bool)> {
-        match std::fs::read(path) {
+        match document::files::read_limited(path, MAX_SETTINGS) {
             Ok(bytes) => Ok(parse(&bytes).map_or_else(
-                || (recover(&bytes, std::fs::read(backup(path)).ok().as_deref()), true),
+                || {
+                    (
+                        recover(
+                            &bytes,
+                            document::files::read_limited(&backup(path), MAX_SETTINGS)
+                                .ok()
+                                .as_deref(),
+                        ),
+                        true,
+                    )
+                },
                 |s| (s, false),
             )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), false)),
-            Err(e) => Err(e.into()),
+            Err(document::Error::NotFound) => Ok((Self::default(), false)),
+            Err(e) => Err(e),
         }
     }
 
@@ -233,7 +246,7 @@ impl Settings {
             Err(e) => {
                 log(&format!("settings: {e}"));
                 last.clone()
-                    .or_else(|| parse(&std::fs::read(backup(&file())).ok()?))
+                    .or_else(|| parse(&document::files::read_limited(&backup(&file()), MAX_SETTINGS).ok()?))
                     .unwrap_or_default()
             }
         }
@@ -254,6 +267,9 @@ impl Settings {
             return Ok(false);
         }
         let bytes = serde_json::to_vec_pretty(&current).map_err(|e| document::Error::System(e.to_string()))?;
+        if bytes.len() as u64 > MAX_SETTINGS {
+            return Err(document::Error::TooLarge);
+        }
         if damaged {
             log("settings were damaged and have been repaired");
             std::fs::copy(path, path.with_extension("damaged.json"))?;
@@ -274,7 +290,10 @@ impl Settings {
     /// The former printer, if this device has another certificate. Then the printer was reset, it is a new one, or another
     /// device takes its place. Address and identifier do not matter, an impostor can invent both.
     pub fn replaced(&self, new: &Paired) -> Option<&Paired> {
-        self.former.as_ref().filter(|old| old.fingerprint != new.fingerprint)
+        self.printer
+            .as_ref()
+            .or(self.former.as_ref())
+            .filter(|old| old.fingerprint != new.fingerprint)
     }
 
     pub fn update_address(p: &Printer) -> document::Result<bool> {
@@ -409,10 +428,26 @@ mod tests {
     }
 
     #[test]
+    fn oversized_settings_are_never_replaced_by_defaults() {
+        let folder = folder("oversized-settings");
+        let path = folder.join("settings.json");
+        std::fs::File::create(&path).unwrap().set_len(MAX_SETTINGS + 1).unwrap();
+        assert_eq!(Settings::load_at(&path), Err(document::Error::TooLarge));
+        assert_eq!(paired().save_at(&path), Err(document::Error::TooLarge));
+        assert_eq!(std::fs::metadata(path).unwrap().len(), MAX_SETTINGS + 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn a_new_certificate_at_the_former_printer_is_noticed() {
         let mut s = paired();
         let old = s.printer.clone().unwrap();
         assert_eq!(s.replaced(&old), None);
+        let changed = Paired {
+            fingerprint: "changed".into(),
+            ..old.clone()
+        };
+        assert_eq!(s.replaced(&changed), Some(&old));
         s.disconnect();
         assert!(s.printer.is_none() && !s.panel_button);
         // A second click changes nothing, and the pin survives in the file
