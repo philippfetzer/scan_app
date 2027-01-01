@@ -212,6 +212,13 @@ pub(crate) fn hide(i: &mut RgbImage, s: &Steps, data: &[u8]) {
 
 /// The same for a reduced picture that is only shown on the screen. `size` is that of the whole scan.
 pub fn hide_reduced(i: &mut RgbImage, s: &Steps, size: (u32, u32)) {
+    if s.redact.is_empty() {
+        return;
+    }
+    if crate::imaging::check_size(size.0, size.1).is_err() {
+        i.fill(0);
+        return;
+    }
     let grid = Grid {
         size,
         block: (8, 8),

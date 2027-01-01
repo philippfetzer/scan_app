@@ -30,18 +30,7 @@ pub struct Output {
 }
 
 fn read_pdf(path: &std::path::Path) -> document::Result<Vec<u8>> {
-    use std::io::Read;
-    const MAX: u64 = 128 * 1024 * 1024;
-    let input = std::fs::File::open(path)?;
-    if input.metadata()?.len() > MAX {
-        return Err(document::Error::TooLarge);
-    }
-    let mut data = Vec::new();
-    input.take(MAX + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX {
-        return Err(document::Error::TooLarge);
-    }
-    Ok(data)
+    files::read_limited(path, 128 << 20)
 }
 
 // Even a file locked against writes can be replaced by a rename. Never overwrite the source.
@@ -72,7 +61,6 @@ pub struct Form {
     pub inspected: Option<Result<Inspection, document::Error>>,
     pub suggestions: Vec<String>,
     pub running: Option<usize>,
-    pub cancel: CancelToken,
 }
 
 /// Letters of a password. Shorter ones can be found out by trying, but are allowed.
@@ -82,6 +70,9 @@ const QUALITIES: [Quality; 3] = [Quality::Small, Quality::Medium, Quality::Best]
 
 impl Main {
     pub(super) fn open_export(&mut self, c: &Ctx) {
+        if self.active_export.is_some() {
+            return self.fail(t("update-busy"));
+        }
         let Some(e) = &mut self.editor else { return };
         if e.session.data.needs_review || self.scanning.is_some() || self.unsaved.is_some() {
             return;
@@ -110,7 +101,7 @@ impl Main {
                 let found = (|| {
                     // Without a language there is no reason to draw the page
                     let (first, language) = (set.pages.first()?, language?);
-                    let words = document::recognition::recognise(&set.finished(first).ok()?, &language).ok()?;
+                    let words = out::suggestion_words(&set.original(first).ok()?, &first.steps, &language).ok()?;
                     Some(out::name_suggestions(&words))
                 })()
                 .unwrap_or_default();
@@ -160,13 +151,17 @@ impl Main {
 
     pub(super) fn run_export(&mut self, kind: Kind, c: &Ctx) {
         // A password that was typed after picking the file still has to be checked
-        if matches!(&self.export, Some(f) if f.append.is_some() && !matches!(f.inspected, Some(Ok(_)))) {
+        if matches!(&self.export, Some(f) if f.append.is_some() && f.inspected.is_none()) {
+            return;
+        }
+        if matches!(&self.export, Some(f) if f.append.is_some() && matches!(f.inspected, Some(Err(_)))) {
             return self.inspect(c);
         }
         let (Some(e), Some(f)) = (&mut self.editor, &mut self.export) else {
             return;
         };
-        if f.running.is_some()
+        if self.active_export.is_some()
+            || f.running.is_some()
             || e.session.data.pages.is_empty()
             || e.session.data.needs_review
             || self.scanning.is_some()
@@ -209,8 +204,8 @@ impl Main {
         };
         f.job = id;
         f.running = Some(0);
-        f.cancel = CancelToken::new();
-        let cancel = f.cancel.clone();
+        let cancel = CancelToken::new();
+        self.active_export = Some((id, cancel.clone()));
         let (name, archive, at_start, append, old) = (
             f.name.clone(),
             f.archive && !f.protect,
@@ -227,12 +222,16 @@ impl Main {
         let progress = c.completion();
         c.spawn_background(move |_| {
             // Only cancelled when the window closes, so nobody reads this error
-            let step = |n| {
-                let _ = progress.clone().complete(Msg::Progress(id, n));
+            let check = || {
                 if cancel.is_cancelled() {
                     return Err(document::Error::InUse);
                 }
                 Ok(())
+            };
+            let step = |n| {
+                check()?;
+                let _ = progress.clone().complete(Msg::Progress(id, n));
+                Ok::<_, document::Error>(())
             };
             let mut no_text = false;
             let mut work = || {
@@ -247,6 +246,7 @@ impl Main {
                         } else {
                             format!("{name}-{:02}", n + 1)
                         };
+                        check()?;
                         last = files::save_unique(&folder, &stem, "jpg", &picture)?;
                     }
                     return Ok(last);
@@ -262,10 +262,12 @@ impl Main {
                         language.as_deref(),
                     )?);
                 }
+                check()?;
                 no_text = language.is_some() && pages.iter().all(|p| p.words.is_empty());
                 if let Some(path) = &append {
                     let data = checked.as_ref().ok_or(document::Error::InUse)?;
                     let new = pdf::append(data, Some(old.as_str()).filter(|p| !p.is_empty()), pages, at_start)?;
+                    check()?;
                     return save_merged(path, data, &new);
                 }
                 let now = document::session::now();
@@ -276,7 +278,9 @@ impl Main {
                     archive,
                     password: password.as_deref(),
                 };
-                files::save_unique(&folder, &name, "pdf", &pdf::create(pages, &meta)?)
+                let pdf = pdf::create(pages, &meta)?;
+                check()?;
+                files::save_unique(&folder, &name, "pdf", &pdf)
             };
             // The job goes back with its answer in every case
             let result = careful(document_broken(), &mut work);
@@ -285,6 +289,9 @@ impl Main {
     }
 
     pub(super) fn exported(&mut self, job: Job, r: Result<Output, document::Error>) {
+        if self.active_export.as_ref().is_some_and(|(id, _)| *id == job.id) {
+            self.active_export = None;
+        }
         let matching = self
             .export
             .as_ref()
@@ -439,6 +446,7 @@ impl Main {
                             Msg::Export(Box::new(|f: &mut Form| {
                                 f.append = None;
                                 f.inspected = None;
+                                f.old_password.clear();
                             }))
                         })),
                     ))
@@ -615,6 +623,7 @@ impl Main {
             None => row((
                 button("\u{e74e}", if target.is_some() { t("append-now") } else { t("save") })
                     .style(ButtonStyle::Accent)
+                    .is_enabled(target.is_none() || f.inspected.is_some())
                     .on_click(k.callback(|()| Msg::RunExport(Kind::Pdf))),
                 button("\u{eb9f}", t("as-images"))
                     .is_enabled(!f.protect && !f.archive && f.append.is_none())

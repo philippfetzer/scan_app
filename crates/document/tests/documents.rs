@@ -322,7 +322,10 @@ fn every_page_of_a_tiff_is_printed() {
             assert_eq!(s.sheet(n, (50, 50)).unwrap().get_pixel(25, 25).0, [shade; 3]);
         }
         assert!(s.sheet(3, (50, 50)).is_err());
-        assert_eq!(open(&tiff(big_endian, &[(200, false)])).unwrap().pages().unwrap(), 1);
+        let single = open(&tiff(big_endian, &[(200, false)])).unwrap();
+        assert_eq!(single.pages().unwrap(), 1);
+        assert!(single.sheet(1, (50, 50)).is_err());
+        assert!(single.sheet(0, (0, 50)).is_err());
         // The preview comes first
         for pages in [&[(90, true), (20, false)][..], &[(90, true), (20, false), (90, true)]] {
             let s = open(&tiff(big_endian, pages)).unwrap();
@@ -332,6 +335,15 @@ fn every_page_of_a_tiff_is_printed() {
         // The rest is missing: better nothing than only a part
         let whole = tiff(big_endian, &[(200, false), (20, false)]);
         assert!(open(&whole[..190]).is_err());
+        let mut cycle = tiff(big_endian, &[(200, false)]);
+        let first = cycle[4..8].to_vec();
+        cycle[118..122].copy_from_slice(&first);
+        assert!(open(&cycle).is_err());
+        assert!(open(&tiff(big_endian, &[(90, true)])).is_err());
+        let mut too_many_tags = vec![0; 8 + 2 + 4097 * 12 + 4];
+        too_many_tags[..8].copy_from_slice(&whole[..8]);
+        too_many_tags[8..10].copy_from_slice(&[0x10, 0x10]);
+        assert!(open(&too_many_tags).is_err());
     }
     std::fs::remove_file(file).unwrap();
 }

@@ -375,6 +375,73 @@ fn sessions_that_cannot_be_opened_are_listed_with_the_reason() {
 }
 
 #[test]
+fn panel_scan_survives_before_first_rename() {
+    let st = setup("panel-cut");
+    let id = "1700000000000-0";
+    let folder = st.folder().join(id);
+    fs::create_dir(&folder).unwrap();
+    let jpeg = sample();
+    fs::write(folder.join("~mescan-3-7.part"), &jpeg[..100]).unwrap();
+    assert!(st.list().is_empty());
+    fs::write(folder.join("~mescan-3-8.part"), &jpeg).unwrap();
+    assert_eq!(st.list()[0].pages, 1);
+    let s = st.open(id).unwrap();
+    assert!(s.data.needs_review && !s.data.exported);
+    assert_eq!(s.original(&s.data.pages[0].id).unwrap(), jpeg);
+    assert!(st.list()[0].first.is_none());
+    drop(s);
+    assert_eq!(st.open(id).unwrap().data.pages.len(), 1);
+    fs::remove_dir_all(st.folder()).unwrap();
+}
+
+#[test]
+fn cleanup_spares_unknown_folders_and_late_scans() {
+    let st = setup("unrelated");
+    let other = st.folder().join("~deleted-receipts");
+    fs::create_dir(&other).unwrap();
+    let st = Store::new(st.folder()).unwrap();
+    assert!(other.exists());
+    let (s, _) = st.keep(&sample(), 300).unwrap();
+    let (id, snapshot) = (s.id(), s.data.clone());
+    let folder = st.folder().join(&id);
+    drop(s);
+    for name in ["~mescan-not-mine.part", "~mescan-42-9.part", "session.bak"] {
+        let path = folder.join(name);
+        if name == "session.bak" {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, sample()).unwrap();
+        }
+        assert_eq!(st.delete_if(&id, Some(&snapshot)), Err(document::Error::InUse));
+        assert!(path.exists());
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    fs::remove_dir_all(st.folder()).unwrap();
+}
+
+#[test]
+fn session_paths_and_stored_dimensions_are_checked_before_preview() {
+    let st = setup("bounds");
+    let (mut s, _) = st.keep(&sample(), 300).unwrap();
+    let id = s.id();
+    fs::write(st.folder().join("outside.jpg"), sample()).unwrap();
+    assert_eq!(s.original("../outside"), Err(document::Error::NotFound));
+    s.data.pages[0].width = u32::MAX;
+    s.save().unwrap();
+    drop(s);
+    assert_eq!(st.list()[0].problem, Some(document::Error::TooLarge));
+    assert_eq!(st.open(&id).unwrap_err(), document::Error::TooLarge);
+    let path = st.folder().join(&id).join("session.json");
+    fs::File::create(&path).unwrap().set_len((16 << 20) + 1).unwrap();
+    assert_eq!(st.open(&id).unwrap_err(), document::Error::TooLarge);
+    assert_eq!(fs::metadata(path).unwrap().len(), (16 << 20) + 1);
+    fs::remove_dir_all(st.folder()).unwrap();
+}
+
+#[test]
 fn a_finished_scan_with_a_temporary_name_is_rescued() {
     let st = setup("staged");
     let (s, _) = st.keep(&sample(), 300).unwrap();

@@ -172,7 +172,7 @@ pub enum Msg {
     PrintForm(Change<print::Form>),
     PrintSession,
     DrawSheet,
-    Sheet(u64, Result<(EncodedImage, u32), document::Error>),
+    Sheet(u64, document::Result<print::Preview>),
     Cover(sessions::Cover),
     Print,
     PrintProgress(JobState),
@@ -231,6 +231,8 @@ struct Main {
     covers: sessions::Covers,
     editor: Option<Editor>,
     export: Option<Form>,
+    /// The export can outlive its form when another session is opened.
+    active_export: Option<(u64, CancelToken)>,
     scanning: Option<(CancelToken, Phase)>,
     /// Could not be saved, for example because the disk is full. Kept until it works.
     unsaved: Option<(editor::Target, Scan)>,
@@ -298,7 +300,12 @@ impl Main {
         let leaves = match &message {
             Msg::Tab(tab) => *tab != self.tab,
             Msg::Request(r) => !r.is_empty(),
-            Msg::New | Msg::CloseSession | Msg::OpenExport | Msg::Update | Msg::UpdateReady(Ok(_)) => true,
+            Msg::New
+            | Msg::CloseSession
+            | Msg::OpenExport
+            | Msg::PrintSession
+            | Msg::Update
+            | Msg::UpdateReady(Ok(_)) => true,
             Msg::NoticeAction => {
                 matches!(&self.notice, Some(n) if matches!(n.action, Some(Action::Undo | Action::Update)))
             }
@@ -506,9 +513,10 @@ impl Main {
                 }
             }
             Msg::DrawSheet => self.preview_sheet(c),
-            Msg::Sheet(number, picture) => self.sheet_ready(number, picture),
-            Msg::Cover(m) => self.covered(m, c),
+            Msg::Sheet(number, picture) => self.sheet_ready(number, picture, c),
+            Msg::Cover(m) => self.covered(m),
             Msg::PrintSession => {
+                self.print.password.clear();
                 self.print.source = self
                     .editor
                     .as_ref()
@@ -520,7 +528,9 @@ impl Main {
                 self.go(Tab::Print, c);
             }
             Msg::Print => {
-                if let Some(s) = self.print.source.clone() {
+                if self.print.sheet.ready()
+                    && let Some(s) = self.print.source.clone()
+                {
                     self.start_print(s, c);
                 }
             }
@@ -589,7 +599,7 @@ impl Main {
                 self.name_timer = Some(c.set_timeout(Duration::from_secs(2), Msg::SaveName));
             }
             Msg::SaveName => self.save_name(),
-            Msg::CheckUpdate if !matches!(self.update, Search::Loading | Search::Installing) => {
+            Msg::CheckUpdate if !matches!(self.update, Search::Checking | Search::Loading | Search::Installing) => {
                 self.update = Search::Checking;
                 c.spawn_background(|_| {
                     careful(Msg::UpdateChecked(Err(update::Error::Storage)), || {
@@ -624,15 +634,19 @@ impl Main {
                 }
             }
             Msg::SkipUpdate => {
-                updates::skip();
-                self.offer = None;
+                if let Some(version) = &self.offer {
+                    match updates::skip(version) {
+                        Ok(()) => self.offer = None,
+                        Err(e) => self.fail(update_error(e)),
+                    }
+                }
             }
         }
     }
 
     /// Never while something is running that would get lost.
     fn install_update(&mut self, c: &Ctx) {
-        if matches!(self.update, Search::Loading | Search::Installing) {
+        if matches!(self.update, Search::Checking | Search::Loading | Search::Installing) {
             return;
         }
         if self.at_stake() == Some(closing::Stake::Running) || self.unsaved.is_some() {
@@ -701,6 +715,9 @@ impl Main {
         self.settings.printer = Some(p);
         self.forget_condition();
         self.save_settings();
+        if self.tab == Tab::Home {
+            self.reload_sessions();
+        }
         shell::start(&["--tray"]);
         self.refresh(c);
     }
@@ -748,6 +765,7 @@ impl Main {
 
     fn reload_sessions(&mut self) {
         self.sessions = self.store.as_ref().map(Store::list).unwrap_or_default();
+        self.covers.retain_current(&self.sessions);
     }
 
     fn save_settings(&mut self) {
@@ -812,13 +830,15 @@ impl Main {
             }
             "sessions" => {
                 if self.close_session() {
-                    self.go(Tab::Scan, c);
+                    self.save_name();
+                    self.tab = Tab::Scan;
                 }
             }
             "device" => self.go(Tab::Device, c),
             "settings" => self.go(Tab::Settings, c),
             "session" => {
-                self.go(Tab::Scan, c);
+                self.save_name();
+                self.tab = Tab::Scan;
                 self.open(rest, c);
             }
             // Only brought to the front. That may have been in the background for days.
@@ -846,7 +866,9 @@ impl Main {
         if tab == Tab::Settings {
             self.inspect_rules(c);
         }
-        self.reload_sessions();
+        if (tab == Tab::Home && self.settings.printer.is_some()) || (tab == Tab::Scan && self.editor.is_none()) {
+            self.reload_sessions();
+        }
         if tab == Tab::Print {
             self.preview_sheet(c);
         }
@@ -876,7 +898,8 @@ impl Main {
 
     fn invalidate_print(&mut self) {
         if matches!(self.print.source, Some(print::Source::Session(_))) {
-            self.print.source = None
+            self.print.source = None;
+            self.print.sheet = print::Sheet::default();
         }
     }
 
@@ -1143,6 +1166,7 @@ impl Component for Main {
             covers: sessions::Covers::default(),
             editor: None,
             export: None,
+            active_export: None,
             scanning: None,
             unsaved: None,
             print: print::Form::default(),
@@ -1172,7 +1196,8 @@ impl Component for Main {
         m.go(Tab::Home, c);
         match updates::finished() {
             Some(session) if request.is_empty() => m.request(&format!("session {session}"), c),
-            _ => m.request(request, c),
+            _ if !request.is_empty() => m.request(request, c),
+            _ => {}
         }
         if let Some(v) = m.offer.clone().filter(|_| m.notice.is_none()) {
             m.say(

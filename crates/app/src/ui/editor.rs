@@ -91,6 +91,7 @@ pub struct Editor {
     thumbs: HashMap<String, (Steps, EncodedImage)>,
     generation: u64,
     running: bool,
+    preview_failed: bool,
     /// `true` cuts, `false` blackens
     tool: Option<(bool, Frame)>,
     /// The frame was placed by the user, not just offered
@@ -126,6 +127,7 @@ impl Editor {
             thumbs: HashMap::new(),
             generation: 0,
             running: false,
+            preview_failed: false,
             tool: None,
             placed: false,
             watched: None,
@@ -176,6 +178,7 @@ impl Editor {
     /// Whether this edit would drop the open frame without the user having said so
     pub fn leaves_frame(&self, edit: &Edit) -> bool {
         match edit {
+            Edit::Remove | Edit::Tool(Some(_)) => true,
             Edit::Select(n) => *n != self.selected && *n < self.session.data.pages.len(),
             // "Cancel" for a frame is clear, "Done" for a black box is not
             Edit::Tool(None) => !self.is_cutting(),
@@ -197,6 +200,10 @@ impl Editor {
                     p.steps.mask_angle = p.steps.angle;
                 }
                 p.steps.redact.push(f);
+                // Never keep a frame without this mask on screen while rendering its replacement.
+                self.shown = None;
+                self.before = None;
+                self.original = false;
                 self.tool = Some((false, moved(f, (0, 0), 0.0, f[3] - f[1] + 0.02)));
             }
             self.placed = false;
@@ -313,6 +320,10 @@ impl Editor {
             self.session.data.pages.len()
         };
         let page = self.session.insert(at, jpeg, target.dpi, target.page.as_deref())?;
+        if let Some(old) = &target.page {
+            self.thumbs.remove(old);
+            self.examining.remove(old);
+        }
         self.examining.insert(page.id, target.wish);
         self.dirty = false;
         Ok(at)
@@ -325,6 +336,7 @@ impl Editor {
         let at = at.min(self.session.data.pages.len().saturating_sub(1));
         if watching {
             self.selected = at;
+            self.original = false;
         }
         if let Some(p) = self.session.data.pages.get(at) {
             let (store, session, instance) = (self.store.clone(), self.session.id(), self.instance);
@@ -365,11 +377,14 @@ impl Editor {
     /// Renders the preview and missing thumbnails in the background.
     pub fn refresh(&mut self, c: &Ctx) {
         self.generation += 1;
+        self.preview_failed = false;
         if self.running {
             return;
         }
         let Some(mut p) = self.page().cloned() else {
             self.shown = None;
+            self.before = None;
+            self.base = None;
             return;
         };
         // Follows as soon as the page is straight, otherwise it would jump
@@ -647,7 +662,9 @@ impl Main {
                     e.tool = None;
                     match e.session.remove(&id) {
                         Ok(gone) => {
+                            e.thumbs.remove(&id);
                             e.undo = gone;
+                            e.original = false;
                             e.dirty = false;
                             e.selected = e.selected.min(e.session.data.pages.len().saturating_sub(1));
                             e.refresh(c);
@@ -663,9 +680,10 @@ impl Main {
                     problem = e.session.restore(at, page).err();
                     if problem.is_none() {
                         e.undo = None;
+                        e.original = false;
+                        e.selected = at.min(e.session.data.pages.len().saturating_sub(1));
+                        e.refresh(c);
                     }
-                    e.selected = at.min(e.session.data.pages.len().saturating_sub(1));
-                    e.refresh(c);
                 }
             }
             Edit::Change(change) => {
@@ -740,6 +758,10 @@ impl Main {
             Edit::Original(on) => {
                 if e.original != on {
                     e.original = on;
+                    if !on && e.page().is_some_and(|p| !p.steps.redact.is_empty()) {
+                        e.shown = None;
+                        e.before = None;
+                    }
                     e.refresh(c);
                 }
             }
@@ -783,7 +805,12 @@ impl Main {
                             number: generation,
                         });
                     }
-                    None => problem = Some(document::Error::Image),
+                    None => {
+                        e.shown = None;
+                        e.before = None;
+                        e.preview_failed = true;
+                        problem = Some(document::Error::Image);
+                    }
                 }
                 e.thumbnails(c);
             }
@@ -1190,6 +1217,8 @@ impl Main {
         let Some(shown) = e.shown.as_ref().filter(|s| e.page().is_some_and(|p| p.id == s.page)) else {
             let hint = if e.session.data.pages.is_empty() {
                 t("no-pages")
+            } else if e.preview_failed {
+                t("error-image")
             } else {
                 t("loading")
             };
@@ -1422,7 +1451,7 @@ impl Main {
 /// A quarter turn takes the frames along.
 fn turn(s: &mut Steps) {
     let turned = |[l, t, r, b]: Frame| [1.0 - b, l, 1.0 - t, r];
-    s.turns = (s.turns + 1) % 4;
+    s.turns = (s.turns % 4 + 1) % 4;
     s.crop = s.crop.map(turned);
     s.redact.iter_mut().for_each(|f| *f = turned(*f));
 }
@@ -1627,5 +1656,8 @@ mod tests {
         let mut s = start.clone();
         (0..4).for_each(|_| turn(&mut s));
         assert_eq!(s, start);
+        s.turns = u8::MAX;
+        turn(&mut s);
+        assert_eq!(s.turns, 0);
     }
 }
