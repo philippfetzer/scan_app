@@ -2,6 +2,14 @@
 use super::{editor::PageSet, *};
 use document::{imaging, rendering};
 use printer::printing::{self, Paper, PrintSettings, Raster};
+use sha2::{Digest, Sha256};
+
+pub struct Preview {
+    image: EncodedImage,
+    pages: u32,
+    // Keep only a digest while the user decides whether to print a potentially large file.
+    file: Option<[u8; 32]>,
+}
 
 #[derive(Clone)]
 pub enum Source {
@@ -25,18 +33,37 @@ pub enum What {
 #[derive(Default)]
 pub struct Sheet {
     number: u64,
-    picture: Option<Result<(EncodedImage, u32), document::Error>>,
+    picture: Option<document::Result<Preview>>,
     timer: Option<ComponentTimer>,
 }
 
 impl Sheet {
+    pub(super) fn ready(&self) -> bool {
+        self.drawn().is_some_and(|p| (1..=MAX_PAGES).contains(&p.pages))
+    }
+
+    fn reset(&mut self) -> u64 {
+        self.number = ticket();
+        self.picture = None;
+        self.timer = None;
+        self.number
+    }
+
+    fn accept(&mut self, number: u64, picture: document::Result<Preview>) -> bool {
+        if self.number != number {
+            return false;
+        }
+        self.picture = Some(picture);
+        true
+    }
+
     /// Draws after a pause, not with every letter of a password. Trying a password takes time on purpose.
     pub(super) fn wait(&mut self, c: &Ctx) {
-        self.number = ticket();
+        self.reset();
         self.timer = Some(c.set_timeout(Duration::from_millis(500), Msg::DrawSheet));
     }
 
-    fn drawn(&self) -> Option<&(EncodedImage, u32)> {
+    fn drawn(&self) -> Option<&Preview> {
         self.picture.as_ref()?.as_ref().ok()
     }
 }
@@ -44,6 +71,8 @@ impl Sheet {
 pub struct Form {
     pub what: What,
     pub sheet: Sheet,
+    /// Only one document decoder at a time, even while the user changes files or passwords.
+    rendering: Option<u64>,
     pub source: Option<Source>,
     pub password: String,
     pub copies: u32,
@@ -59,6 +88,7 @@ impl Default for Form {
         Self {
             what: What::Document,
             sheet: Sheet::default(),
+            rendering: None,
             source: None,
             password: String::new(),
             copies: 1,
@@ -96,15 +126,27 @@ fn paper() -> Paper {
     }
 }
 
-fn raster(source: &Source, password: &str, s: PrintSettings, cancel: &CancelToken) -> Result<Raster, String> {
+fn raster(
+    source: &Source,
+    password: &str,
+    s: PrintSettings,
+    cancel: &CancelToken,
+    expected: Option<[u8; 32]>,
+) -> Result<Raster, String> {
+    let check = || {
+        if cancel.is_cancelled() {
+            Err(i18n::printer_error(&printer::Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     let (w, h) = s.paper.pixels();
     let sheet = (w as u32, h as u32);
     let problem = |e: document::Error| i18n::document_error(&e).to_owned();
     let mut out = Raster::new(s);
     let mut add = |i: &image::RgbImage, total| {
-        if cancel.is_cancelled() {
-            return Err(i18n::printer_error(&printer::Error::Cancelled));
-        }
+        check()?;
         out.add(i.as_raw(), total).map_err(|e| {
             if e == printer::Error::TooLarge {
                 t("too-large").into()
@@ -115,12 +157,18 @@ fn raster(source: &Source, password: &str, s: PrintSettings, cancel: &CancelToke
     };
     match source {
         Source::File(path) => {
-            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty())).map_err(problem)?;
+            let data = document::files::read_limited(path, rendering::MAX_FILE).map_err(problem)?;
+            if expected != Some(Sha256::digest(&data).into()) {
+                return Err(t("print-changed").into());
+            }
+            check()?;
+            let f = rendering::Source::read(data, Some(password).filter(|p| !p.is_empty())).map_err(problem)?;
             let total = f.pages().map_err(problem)?;
             if total > MAX_PAGES {
                 return Err(tf("print-too-long", &[("n", &MAX_PAGES.to_string())]));
             }
             for n in 0..total {
+                check()?;
                 add(&f.sheet(n, sheet).map_err(problem)?, total)?;
             }
         }
@@ -129,6 +177,7 @@ fn raster(source: &Source, password: &str, s: PrintSettings, cancel: &CancelToke
                 return Err(tf("print-too-long", &[("n", &MAX_PAGES.to_string())]));
             }
             for p in &set.pages {
+                check()?;
                 let i = set.finished(p).map_err(problem)?;
                 let i = if i.width() > i.height() {
                     image::imageops::rotate90(&i)
@@ -143,12 +192,14 @@ fn raster(source: &Source, password: &str, s: PrintSettings, cancel: &CancelToke
         }
         Source::Images(list) => {
             for d in list {
+                check()?;
                 let i = imaging::decode(d).map_err(problem)?;
                 add(&imaging::compose(sheet, &[(i, 300)], printing::DPI), list.len() as u32)?;
             }
         }
         Source::Card(front, back) => {
             let cut = |d: &[u8]| -> Result<(image::RgbImage, u32), String> {
+                check()?;
                 let i = imaging::decode(d).map_err(problem)?;
                 let mut steps = imaging::Steps::default();
                 document::detect::examine(&i, true).1.apply(&mut steps);
@@ -197,7 +248,7 @@ fn each_copy(
     mut one: impl FnMut(bool) -> Result<JobState, printer::Error>,
 ) -> Result<(), String> {
     for done in 0..copies {
-        let problem = if done > 0 && cancel.is_cancelled() {
+        let problem = if cancel.is_cancelled() {
             t("print-cancelled").to_owned()
         } else {
             match one(done > 0) {
@@ -226,17 +277,23 @@ fn each_copy(
 }
 
 /// Draws the first sheet small, the same way as for the printer.
-fn first_sheet(source: &Source, password: &str, colour: bool) -> document::Result<(EncodedImage, u32)> {
+fn first_sheet(source: &Source, password: &str, colour: bool) -> document::Result<Preview> {
     const DPI: u32 = 72;
     let (w, h) = paper().pixels();
     let small = |v: usize| v as u32 * DPI / printing::DPI;
     let sheet = (small(w), small(h));
-    let (i, pages) = match source {
+    let (i, pages, file) = match source {
         Source::File(path) => {
-            let f = rendering::Source::open(path, Some(password).filter(|p| !p.is_empty()))?;
-            (f.sheet(0, sheet)?, f.pages()?)
+            let data = document::files::read_limited(path, rendering::MAX_FILE)?;
+            let digest = Sha256::digest(&data).into();
+            let f = rendering::Source::read(data, Some(password).filter(|p| !p.is_empty()))?;
+            (f.sheet(0, sheet)?, f.pages()?, Some(digest))
         }
-        Source::Session(set) => (super::editor::sheet_preview(set, sheet, DPI)?, set.pages.len() as u32),
+        Source::Session(set) => (
+            super::editor::sheet_preview(set, sheet, DPI)?,
+            set.pages.len() as u32,
+            None,
+        ),
         Source::Images(_) | Source::Card(..) => return Err(document::Error::NotFound),
     };
     let i = image::DynamicImage::ImageRgb8(i);
@@ -245,19 +302,29 @@ fn first_sheet(source: &Source, password: &str, colour: bool) -> document::Resul
     } else {
         image::DynamicImage::ImageLuma8(i.to_luma8())
     };
-    Ok((EncodedImage::new(imaging::encode_jpeg(&i, 85)?), pages))
+    Ok(Preview {
+        image: EncodedImage::new(imaging::encode_jpeg(&i, 85)?),
+        pages,
+        file,
+    })
 }
 
 impl Main {
     /// Draws the sheet anew when something changed that is visible on it.
     pub(super) fn preview_sheet(&mut self, c: &Ctx) {
-        let number = ticket();
-        self.print.sheet.number = number;
-        self.print.sheet.timer = None;
+        self.print.sheet.reset();
+        self.draw_latest(c);
+    }
+
+    fn draw_latest(&mut self, c: &Ctx) {
+        if self.print.rendering.is_some() || self.print.sheet.timer.is_some() || self.tab != Tab::Print {
+            return;
+        }
         let Some(source) = self.print.source.clone() else {
-            self.print.sheet.picture = None;
             return;
         };
+        let number = self.print.sheet.number;
+        self.print.rendering = Some(number);
         let (password, colour) = (self.print.password.clone(), self.print.colour);
         c.spawn_background(move |_| {
             careful(Msg::Sheet(number, document_broken()), || {
@@ -266,9 +333,13 @@ impl Main {
         });
     }
 
-    pub(super) fn sheet_ready(&mut self, number: u64, picture: Result<(EncodedImage, u32), document::Error>) {
-        if self.print.sheet.number == number {
-            self.print.sheet.picture = Some(picture);
+    pub(super) fn sheet_ready(&mut self, number: u64, picture: document::Result<Preview>, c: &Ctx) {
+        if self.print.rendering != Some(number) {
+            return;
+        }
+        self.print.rendering = None;
+        if !self.print.sheet.accept(number, picture) {
+            self.draw_latest(c);
         }
     }
 
@@ -310,9 +381,10 @@ impl Main {
             self.print.password.clone(),
             c.completion(),
         );
+        let expected = self.print.sheet.drawn().and_then(|p| p.file);
         c.spawn_background(move |_| {
             careful(Msg::Printed(Err(t("error-system").into())), || {
-                Msg::Printed(raster(&source, &password, s, &cancel).and_then(|r| {
+                Msg::Printed(raster(&source, &password, s, &cancel, expected).and_then(|r| {
                     print(printer, &r, copies, &cancel, |s| {
                         let _ = progress.clone().complete(Msg::PrintProgress(s));
                     })
@@ -466,7 +538,7 @@ impl Main {
                 What::Document => button("\u{e749}", t("print"))
                     .style(ButtonStyle::Accent)
                     .min_width(160.0)
-                    .is_enabled(free && f.source.is_some())
+                    .is_enabled(free && f.source.is_some() && f.sheet.ready())
                     .on_click(k.callback(|()| Msg::Print))
                     .into(),
                 _ if self.scanning.is_some() => self.scan_button("", || Msg::CancelScan, k),
@@ -526,14 +598,14 @@ impl Main {
     fn summary(&self) -> String {
         let f = &self.print;
         let pages = match f.what {
-            What::Document => f.sheet.drawn().map(|p| p.1),
+            What::Document => f.sheet.drawn().map(|p| p.pages),
             _ => Some(1),
         };
         let colour = t(if f.colour { "mode-colour" } else { "mode-grey" });
         match pages {
             Some(p) => {
                 let each = if f.duplex { p.div_ceil(2) } else { p };
-                let n = each * f.copies.clamp(1, 99);
+                let n = each.saturating_mul(f.copies.clamp(1, 99));
                 format!("{} \u{b7} {colour}", tf("sheets", &[("n", &n.to_string())]))
             }
             None => colour.into(),
@@ -563,8 +635,8 @@ impl Main {
             .collect();
         let known = f.sheet.drawn().filter(|_| f.what == What::Document);
         let picture = match (known, f.what) {
-            (Some((i, _)), _) => Image::new()
-                .source_data(i.clone())
+            (Some(p), _) => Image::new()
+                .source_data(p.image.clone())
                 .stretch(Stretch::Fill)
                 .width(w)
                 .height(h),
@@ -573,7 +645,8 @@ impl Main {
             (None, What::Card) => drawing(art::sheet(art::Layout::Card, f.colour, w, h), w, h),
         };
         let caption = match known {
-            Some((_, pages)) => tf("export-progress", &[("n", "1"), ("total", &pages.to_string())]),
+            Some(p) if p.pages > MAX_PAGES => tf("print-too-long", &[("n", &MAX_PAGES.to_string())]),
+            Some(p) => tf("export-progress", &[("n", "1"), ("total", &p.pages.to_string())]),
             None if f.what == What::Document => match &f.sheet.picture {
                 Some(Err(e)) => i18n::document_error(e),
                 None if f.source.is_some() => t("loading"),
@@ -607,6 +680,60 @@ impl Main {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_file_after_preview_requires_another_preview() {
+        let path = std::env::temp_dir().join(format!("MeScan-preview-{}.jpg", std::process::id()));
+        let source = Source::File(path.clone());
+        let settings = PrintSettings {
+            paper: Paper::A4,
+            colour: true,
+            duplex: false,
+            high_quality: false,
+        };
+        let image = |v| {
+            imaging::encode_jpeg(
+                &image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(100, 100, image::Rgb([v; 3]))),
+                90,
+            )
+            .unwrap()
+        };
+        std::fs::write(&path, image(20)).unwrap();
+        let preview = first_sheet(&source, "", true).unwrap();
+        let prepare = || raster(&source, "", settings, &CancelToken::new(), preview.file);
+        assert_eq!(prepare().unwrap().pages(), 1);
+        std::fs::write(&path, image(200)).unwrap();
+        assert_eq!(prepare().err().as_deref(), Some(t("print-changed")));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_password_change_clears_the_previous_sheet_and_invalidates_late_replies() {
+        let mut sheet = Sheet::default();
+        let old = sheet.reset();
+        let preview = |pages| {
+            Ok(Preview {
+                image: EncodedImage::from_static(b"preview"),
+                pages,
+                file: None,
+            })
+        };
+        sheet.picture = Some(preview(1));
+        assert!(sheet.ready());
+        assert_ne!(sheet.reset(), old);
+        assert!(!sheet.accept(old, preview(1)));
+        assert!(sheet.picture.is_none() && !sheet.ready());
+        sheet.picture = Some(preview(MAX_PAGES + 1));
+        assert!(!sheet.ready());
+    }
+
+    #[test]
+    fn cancellation_during_preparation_does_not_send_the_first_copy() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = each_copy(1, &cancel, |_| panic!("sent a cancelled copy"));
+        assert_eq!(result, Err(t("print-cancelled").into()));
+    }
 
     #[test]
     fn a_problem_tells_how_many_copies_are_done() {

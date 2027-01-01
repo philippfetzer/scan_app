@@ -75,10 +75,18 @@ fn reader(d: &[u8]) -> Result<impl ImageDecoder + '_> {
     r.limits(l);
     let d = r.into_decoder()?;
     let (w, h) = d.dimensions();
-    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+    check_size(w, h)?;
+    Ok(d)
+}
+
+pub(crate) fn check_size(w: u32, h: u32) -> Result<()> {
+    if w == 0 || h == 0 {
+        return Err(Error::Image);
+    }
+    if w.max(h) > MAX_EDGE || u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    Ok(d)
+    Ok(())
 }
 
 pub fn size(d: &[u8]) -> Result<(u32, u32)> {
@@ -283,7 +291,14 @@ pub fn with_resolution(mut jpeg: Vec<u8>, dpi: u32) -> Vec<u8> {
 pub fn render(mut i: RgbImage, s: &Steps, crop: bool) -> RgbImage {
     i = match s.turns % 4 {
         1 => imageops::rotate90(&i),
-        2 => imageops::rotate180(&i),
+        2 => {
+            // Reverse whole RGB pixels, leaving the colour channels in their original order.
+            let pixels = i.width() as usize * i.height() as usize;
+            if let Some(raw) = i.get_mut(..pixels * 3) {
+                raw.as_chunks_mut::<3>().0.reverse();
+            }
+            i
+        }
         3 => imageops::rotate270(&i),
         _ => i,
     };
@@ -727,6 +742,25 @@ pub fn compose(sheet: (u32, u32), images: &[(RgbImage, u32)], dpi: u32) -> RgbIm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_turn_reuses_the_buffer_and_preserves_every_channel() {
+        for (w, h) in [(1, 1), (6, 9), (7, 5)] {
+            let i = RgbImage::from_fn(w, h, |x, y| Rgb([x as u8, y as u8, 240]));
+            let address = i.as_ptr();
+            let expected = imageops::rotate180(&i);
+            let turned = render(
+                i,
+                &Steps {
+                    turns: 2,
+                    ..Steps::default()
+                },
+                true,
+            );
+            assert_eq!(turned.as_ptr(), address);
+            assert_eq!(turned, expected);
+        }
+    }
 
     /// Yellowish paper with a shadow and rows of "text"
     fn page(angle: f32) -> RgbImage {

@@ -19,6 +19,20 @@ const BACKUP: &str = "session.bak";
 const LOCK: &str = "session.lock";
 /// Beginning of the names of folders that are being deleted. No session can have such a name.
 const DELETED: &str = "~deleted-";
+const MAX_INDEX: u64 = 16 << 20;
+// The scanner accepts up to two bytes per pixel plus one MiB of headers.
+const MAX_SCAN: u64 = 300 << 20;
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn original(folder: &Path, id: &str) -> Result<Vec<u8>> {
+    if !valid_id(id) {
+        return Err(Error::NotFound);
+    }
+    files::read_limited(&folder.join(format!("{id}.jpg")), MAX_SCAN)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
@@ -95,7 +109,19 @@ impl Store {
         fs::create_dir_all(&folder)?;
         // Rests of a deletion that was interrupted
         for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
-            if e.file_name().to_str().is_some_and(|n| n.starts_with(DELETED)) {
+            if e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(DELETED))
+                .and_then(|id| id.split_once('-'))
+                .is_some_and(|(stamp, n)| {
+                    stamp.len() == 13
+                        && stamp.bytes().all(|b| b.is_ascii_digit())
+                        && !n.is_empty()
+                        && n.len() <= 3
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                })
+                && e.file_type().is_ok_and(|t| t.is_dir())
+            {
                 let _ = fs::remove_dir_all(e.path());
             }
         }
@@ -127,14 +153,19 @@ impl Store {
                     name: d.name,
                     changed: d.changed,
                     pages: if recovered && d.pages.is_empty() {
-                        images(&e.path()).len()
+                        images(&e.path()).len() + staged_scans(&e.path())
                     } else {
                         d.pages.len()
                     },
                     order: d.order,
                     changed_offset: d.changed_offset,
                     exported: d.exported,
-                    first: d.pages.into_iter().next(),
+                    // A recovered index may predate a redaction.
+                    first: if d.needs_review {
+                        None
+                    } else {
+                        d.pages.into_iter().next()
+                    },
                     id,
                     problem,
                 })
@@ -199,7 +230,7 @@ impl Store {
 
     fn path(&self, id: &str) -> Result<PathBuf> {
         // Never leaves the folder, wherever the name comes from
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if !valid_id(id) {
             return Err(Error::NotFound);
         }
         Ok(self.0.join(id))
@@ -214,7 +245,7 @@ impl Store {
         let (mut data, recovered) = read(&folder)?;
         // Keep the damaged file for a closer look. As long as that is impossible, it is not replaced.
         let kept = !recovered
-            || fs::read(folder.join(FILE)).map_or(true, |d| {
+            || files::read_limited(&folder.join(FILE), MAX_INDEX).map_or(true, |d| {
                 files::save_unique(&folder, "damaged-session", "json", &d).is_ok()
             });
         let mut repaired = false;
@@ -237,14 +268,17 @@ impl Store {
         // Images that made it to disk but not into the list, for example after a power cut
         rescue_staged(&folder);
         let mut found = false;
+        let known: std::collections::HashSet<_> = data
+            .removed
+            .iter()
+            .chain(data.pages.iter().map(|p| &p.id))
+            .cloned()
+            .collect();
         for id in images(&folder) {
-            if data.removed.contains(&id) || data.pages.iter().any(|p| p.id == id) {
+            if known.contains(&id) {
                 continue;
             }
-            if let Some(p) = fs::read(folder.join(format!("{id}.jpg")))
-                .ok()
-                .and_then(|d| imaging::size(&d).ok())
-            {
+            if let Some(p) = original(&folder, &id).ok().and_then(|d| imaging::size(&d).ok()) {
                 data.pages.push(Page {
                     offset: None,
                     scanned: id.get(..13).and_then(|t| t.parse().ok()).unwrap_or(data.created),
@@ -298,9 +332,16 @@ impl Store {
                 return Err(Error::InUse);
             }
             for entry in fs::read_dir(&folder)? {
-                let path = entry?.path();
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    return Err(Error::InUse);
+                }
+                let path = entry.path();
                 let name = path.file_name().and_then(|n| n.to_str()).ok_or(Error::InUse)?;
-                if matches!(name, FILE | BACKUP | LOCK) || files::is_staged(name) {
+                if matches!(name, FILE | BACKUP | LOCK) {
+                    continue;
+                }
+                if files::is_staged(name) && matches!(staged_scan(&path), Ok(false)) {
                     continue;
                 }
                 if let Some(id) = name.strip_suffix(".jpg")
@@ -333,9 +374,7 @@ impl Store {
 
     /// Original image of a page, also while another window has the session open
     pub fn original(&self, session: &str, page: &str) -> Result<Vec<u8>> {
-        let folder = self.path(session)?;
-        self.path(page)?;
-        Ok(fs::read(folder.join(format!("{page}.jpg")))?)
+        original(&self.path(session)?, page)
     }
 }
 
@@ -380,10 +419,38 @@ fn images(folder: &Path) -> Vec<String> {
         .flatten()
         .flatten()
         .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".jpg")?.to_owned()))
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .filter(|id| valid_id(id))
         .collect();
     all.sort();
     all
+}
+
+// Check only the ends while listing sessions. Full validation happens under the editor lock.
+fn staged_scan(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut header = [0; 2];
+    if len < 4 {
+        return Ok(false);
+    }
+    f.read_exact(&mut header)?;
+    if header != [0xff, 0xd8] {
+        return Ok(false);
+    }
+    let mut tail = vec![0; len.min(1024) as usize];
+    f.seek(SeekFrom::Start(len.saturating_sub(1024)))?;
+    f.read_exact(&mut tail)?;
+    Ok(tail.windows(2).any(|w| w == [0xff, 0xd9]))
+}
+
+fn staged_scans(folder: &Path) -> usize {
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(files::is_staged) && staged_scan(&e.path()).unwrap_or(false))
+        .count()
 }
 
 /// A complete scan that was not renamed anymore before the power went becomes a page. Everything else stays where it is.
@@ -392,7 +459,7 @@ fn rescue_staged(folder: &Path) {
         if !e.file_name().to_str().is_some_and(files::is_staged) {
             continue;
         }
-        let complete = fs::read(e.path()).is_ok_and(|d| {
+        let complete = files::read_limited(&e.path(), MAX_SCAN).is_ok_and(|d| {
             let end = d.get(d.len().saturating_sub(1024)..).unwrap_or_default();
             d.starts_with(&[0xff, 0xd8]) && end.windows(2).any(|w| w == [0xff, 0xd9]) && imaging::decode(&d).is_ok()
         });
@@ -455,10 +522,10 @@ fn read(folder: &Path) -> Result<(Data, bool)> {
         version: u32,
     }
     for name in [FILE, BACKUP] {
-        let text = match fs::read(folder.join(name)) {
+        let text = match files::read_limited(&folder.join(name), MAX_INDEX) {
             Ok(data) => data,
             // Used by another program for the moment, there is nothing to repair
-            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Err(e.into()),
+            Err(e @ (Error::InUse | Error::TooLarge)) => return Err(e),
             // Missing, or on a damaged part of the disk
             Err(_) => continue,
         };
@@ -466,6 +533,10 @@ fn read(folder: &Path) -> Result<(Data, bool)> {
             return Err(Error::Newer);
         }
         if let Ok(mut d) = serde_json::from_slice::<Data>(&text) {
+            // Previews also use the stored dimensions to position and clear redactions.
+            for page in &d.pages {
+                imaging::check_size(page.width, page.height)?;
+            }
             if d.version < 2 {
                 for p in &mut d.pages {
                     if !p.steps.redact.is_empty() {
@@ -485,7 +556,8 @@ fn read(folder: &Path) -> Result<(Data, bool)> {
     }
     // Both files are gone or damaged: the images alone are enough to rebuild the session
     fs::read_dir(folder)?;
-    if images(folder).is_empty() {
+    // A panel scan can lose power before even the first image gets its final name.
+    if images(folder).is_empty() && staged_scans(folder) == 0 {
         return Err(Error::NotFound);
     }
     let created = created(folder.file_name().and_then(|n| n.to_str()).unwrap_or_default());
@@ -597,6 +669,9 @@ impl Session {
     }
 
     fn write(&self, jpeg: &[u8], dpi: u32) -> Result<Page> {
+        if jpeg.len() as u64 > MAX_SCAN {
+            return Err(Error::TooLarge);
+        }
         let (width, height) = imaging::size(jpeg)?;
         let scanned = now();
         let id = free_id(&self.folder, scanned);
@@ -637,7 +712,7 @@ impl Session {
     }
 
     pub fn original(&self, page: &str) -> Result<Vec<u8>> {
-        Ok(fs::read(self.folder.join(format!("{page}.jpg")))?)
+        original(&self.folder, page)
     }
 
     /// Takes a page out of the list. Its image stays on disk until the session is deleted, see [`Self::restore`].
@@ -673,6 +748,9 @@ impl Session {
 
     pub fn save(&mut self) -> Result<()> {
         let text = serde_json::to_vec_pretty(&self.data).map_err(|e| Error::System(e.to_string()))?;
+        if text.len() as u64 > MAX_INDEX {
+            return Err(Error::TooLarge);
+        }
         let path = self.folder.join(FILE);
         // The primary swap is the commit point. A failed mirror update must not cause a duplicate retry.
         files::replace(&path, &text)?;

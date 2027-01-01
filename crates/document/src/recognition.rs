@@ -31,21 +31,25 @@ pub fn languages() -> Vec<String> {
 }
 
 /// Larger text is recognised just as well at 300 dpi, and Windows limits the size.
-const MAX_EDGE: u32 = 4200;
+pub(crate) const MAX_EDGE: u32 = 4200;
 
 pub fn recognise(i: &RgbImage, language: &str) -> Result<Vec<Word>> {
     let engine = Language::CreateLanguage(&HSTRING::from(language))
         .and_then(|l| OcrEngine::TryCreateFromLanguage(&l))
         .map_err(|_| Error::NoRecognition)?;
-    let small = imaging::reduced(i, MAX_EDGE.min(OcrEngine::MaxImageDimension()?));
+    let edge = MAX_EDGE.min(OcrEngine::MaxImageDimension()?);
+    let reduced = (i.width().max(i.height()) > edge).then(|| imaging::reduced(i, edge));
+    let small = reduced.as_ref().unwrap_or(i);
     let (w, h) = small.dimensions();
     // The engine refuses tiny pictures
     if w < 40 || h < 40 {
         return Ok(Vec::new());
     }
-    let grey = image::DynamicImage::ImageRgb8(small).into_luma8();
+    let grey = image::imageops::grayscale(small);
+    drop(reduced);
     let writer = DataWriter::new()?;
     writer.WriteBytes(grey.as_raw())?;
+    drop(grey);
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &writer.DetachBuffer()?,
         BitmapPixelFormat::Gray8,
@@ -53,6 +57,7 @@ pub fn recognise(i: &RgbImage, language: &str) -> Result<Vec<Word>> {
         h.cast_signed(),
     )?;
     let k = i.width() as f32 / w as f32;
+    let ky = i.height() as f32 / h as f32;
     let mut out: Vec<Word> = Vec::new();
     for line in engine.RecognizeAsync(&bitmap)?.join()?.Lines()? {
         for word in line.Words()? {
@@ -65,9 +70,9 @@ pub fn recognise(i: &RgbImage, language: &str) -> Result<Vec<Word>> {
                     .filter(|c| !c.is_control())
                     .collect(),
                 x: r.X * k,
-                y: r.Y * k,
+                y: r.Y * ky,
                 width: r.Width * k,
-                height: r.Height * k,
+                height: r.Height * ky,
                 ends_line: false,
             });
         }

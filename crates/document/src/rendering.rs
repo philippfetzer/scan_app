@@ -40,26 +40,37 @@ impl Tiff {
         };
         // The second format has wider numbers, for files above 4 GB
         let big = number(2, 2)? == 43;
+        if big && (number(4, 2)? != 8 || number(6, 2)? != 0) {
+            return None;
+        }
         let (first, wide, count, entry) = if big { (8, 8, 8, 20) } else { (4, 4, 2, 12) };
         let mut pages: Vec<Vec<u8>> = Vec::new();
         let mut link = first;
         // Damaged files can lead in circles
-        for _ in 0..MAX_TIFF {
+        let mut visited = std::collections::HashSet::new();
+        loop {
             let at = number(link, wide)?;
             if at == 0 {
-                break;
+                return (!pages.is_empty()).then_some(pages);
             }
-            let entries = number(at, count)?.min(4096);
+            if visited.len() == MAX_TIFF || !visited.insert(at) {
+                return None;
+            }
+            let entries = number(at, count)?;
+            if entries > 4096 {
+                return None;
+            }
             let preview = (0..entries).any(|k| {
                 let e = at + count + k * entry;
-                number(e, 2) == Some(254) && number(e + entry - wide, wide).is_some_and(|v| v & 1 == 1)
+                // A LONG occupies the first four bytes even in a BigTIFF value field.
+                let bytes = if big && number(e + 2, 2) == Some(16) { 8 } else { 4 };
+                number(e, 2) == Some(254) && number(e + entry - wide, bytes).is_some_and(|v| v & 1 == 1)
             });
             if !preview {
                 pages.push(data.get(link..link + wide)?.to_vec());
             }
             link = at.checked_add(count + entries * entry)?;
         }
-        Some(pages)
     }
 
     /// Where the file says at which place its first page is described
@@ -85,16 +96,33 @@ pub struct WindowsPdf {
     _apartment: Apartment,
 }
 
-const MAX_FILE: u64 = 500 * 1024 * 1024;
+pub const MAX_FILE: u64 = 500 * 1024 * 1024;
 /// More pages than can be printed at once
 const MAX_TIFF: usize = 1000;
 
+#[test]
+fn big_endian_bigtiff_skips_the_preview_and_requires_a_terminator() {
+    let mut data = b"MM\0+\0\x08\0\0".to_vec();
+    data.extend(16u64.to_be_bytes());
+    data.extend(1u64.to_be_bytes());
+    data.extend(254u16.to_be_bytes());
+    data.extend(4u16.to_be_bytes());
+    data.extend(1u64.to_be_bytes());
+    data.extend(1u32.to_be_bytes());
+    data.extend([0; 4]);
+    data.extend(56u64.to_be_bytes());
+    data.extend([0; 4]);
+    data.extend(0u64.to_be_bytes());
+    assert!(Tiff::pages(&data).is_none());
+    data.extend(0u64.to_be_bytes());
+    assert_eq!(Tiff::pages(&data), Some(vec![56u64.to_be_bytes().to_vec()]));
+    data[5] = 4;
+    assert!(Tiff::pages(&data).is_none());
+}
+
 impl Source {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self> {
-        if std::fs::metadata(path)?.len() > MAX_FILE {
-            return Err(Error::TooLarge);
-        }
-        Self::read(std::fs::read(path)?, password)
+        Self::read(crate::files::read_limited(path, MAX_FILE)?, password)
     }
 
     pub fn read(data: Vec<u8>, password: Option<&str>) -> Result<Self> {
@@ -161,7 +189,11 @@ impl Source {
 
     /// Draws a page so that it fits the sheet. Landscape pages are turned.
     pub fn sheet(&self, page: u32, sheet: (u32, u32)) -> Result<RgbImage> {
+        if sheet.0 == 0 || sheet.1 == 0 {
+            return Err(Error::Image);
+        }
         let mut i = match self {
+            Self::Image(_) if page != 0 => return Err(Error::NotFound),
             Self::Image(i) => Cow::Borrowed(&**i),
             Self::Tiff(t) => Cow::Owned(t.page(page)?),
             Self::Pdf(d) => {

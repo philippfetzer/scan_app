@@ -8,7 +8,7 @@ fn session(store: &Store, name: &str) -> Editor {
     s.add(0, &data, 300).unwrap();
     Editor::new(s, store.clone())
 }
-fn main_state(label: &str) -> (Main, Store) {
+pub(super) fn main_state(label: &str) -> (Main, Store) {
     let folder = std::env::temp_dir().join(format!("MeScan-UI-{label}-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
     let st = Store::new(folder).unwrap();
@@ -39,6 +39,7 @@ fn main_state(label: &str) -> (Main, Store) {
         sessions: vec![],
         covers: sessions::Covers::default(),
         editor: Some(session(&st, "A")),
+        active_export: Some((1, CancelToken::new())),
         export: Some(Form {
             job: 1,
             keep: true,
@@ -65,6 +66,7 @@ fn late_success_must_not_delete_b() {
     // Navigation while exporting A, open B's export form, uncheck Keep. Then A reports success.
     let job = running(&m);
     assert!(m.close_session());
+    assert_eq!(m.at_stake(), Some(closing::Stake::Running));
     let b = session(&st, "B");
     let id = b.session.id();
     m.editor = Some(b);
@@ -79,6 +81,7 @@ fn late_success_must_not_delete_b() {
             no_text: false,
         }),
     );
+    assert!(m.active_export.is_none());
     drop(m);
     let exists = st.open(&id).is_ok();
     std::fs::remove_dir_all(st.folder()).unwrap();
@@ -255,11 +258,15 @@ fn finish(m: Main, st: &Store) {
 fn a_placed_black_box_is_never_dropped_silently() {
     let (mut m, st) = main_state("frame");
     m.export = None;
+    m.active_export = None;
     let e = m.editor.as_mut().unwrap();
     let bytes = e.session.original(&e.page().unwrap().id.clone()).unwrap();
     e.session.add(1, &bytes, 300).unwrap();
     e.open_frame(false);
-    let leaving: [fn() -> Msg; 6] = [
+    let leaving: [fn() -> Msg; 9] = [
+        || Msg::Edit(editor::Edit::Remove),
+        || Msg::Edit(editor::Edit::Tool(Some(true))),
+        || Msg::PrintSession,
         || Msg::OpenExport,
         || Msg::CloseSession,
         || Msg::Tab(Tab::Print),
@@ -299,6 +306,8 @@ fn running_work_keeps_the_window_open() {
     assert!(!m.may_close(false) && m.dialog.is_none());
     assert!(!m.may_close(true) && m.dialog.take() == Some(Dialog::Close));
     m.export = None;
+    assert!(!m.may_close(true));
+    m.active_export = None;
     assert!(m.may_close(true) && m.may_close(false));
     m.scanning = Some((CancelToken::new(), Phase::Scanning));
     assert!(!m.may_close(true));
@@ -348,6 +357,7 @@ fn nothing_starts_while_the_installer_runs() {
 fn a_new_page_is_corrected_before_the_window_closes() {
     let (mut m, st) = main_state("examining");
     m.export = None;
+    m.active_export = None;
     let e = m.editor.as_mut().unwrap();
     let bytes = e.session.original(&e.page().unwrap().id.clone()).unwrap();
     let target = editor::Target {

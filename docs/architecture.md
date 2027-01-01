@@ -45,6 +45,7 @@ Data is stored in `%LOCALAPPDATA%\Me.Scan`. Set `MESCAN_DATA` to use another fol
 - The installer asks every open window to close, again and again for 60 seconds. The user sees one question, and the installer gives up by itself if the work is not done by then.
 - Signing out and shutting down are never held up.
 - An update is downloaded first. Then everything is checked again before the installer starts, and from there on no new scan, print or export begins.
+- The window owns the running export and its cancellation token. Leaving the form does not release the close guard. Only the matching completion releases it.
 - A frame or black area that was placed but not confirmed is never dropped without asking.
 
 ### Settings
@@ -92,6 +93,7 @@ Rules of the crate:
 - The tray process loads no user interface library. Everything that needs more memory for a moment, such as a scan or the search for updates, runs in a process of its own that ends again.
 - Previews are decoded at the size they are shown. Windows shrinks a JPEG while reading it, so a page at 1200 dpi needs 45 MB instead of 430 MB.
 - Only covers that are visible are loaded, one after the other.
+- Print previews have one active decoder. If the file, colour setting or password changes, the old result is discarded and only the latest request is drawn. Printing a document requires a current preview of a file or session with 1 to 200 pages.
 - While everything works, the tray looks after the printer every five minutes. If the printer is off, the pauses grow from 20 seconds to five minutes. A network change or waking up starts again with 20 seconds.
 - The installer leaves out parts of the Windows App Runtime that Me.Scan never loads, see `archive.rs`, and stores the rest compressed. Windows unpacks the files while loading them.
 - The C runtime is part of the programs, nothing else has to be installed.

@@ -2,7 +2,7 @@
 use crate::Result;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -12,7 +12,26 @@ const STAGED: &str = "~mescan-";
 
 /// Whether this is the name of a file that was being written when the app or the PC stopped
 pub(crate) fn is_staged(name: &str) -> bool {
-    name.starts_with(STAGED) && name.ends_with(".part")
+    let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(STAGED)
+        .and_then(|n| n.strip_suffix(".part"))
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(a, b)| number(a) && number(b))
+}
+
+/// Check the open file and bound the read itself, including when a file grows.
+pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(crate::Error::TooLarge);
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(crate::Error::TooLarge);
+    }
+    Ok(data)
 }
 
 // Only clean up a file we created ourselves. Never infer ownership from a name.
@@ -52,13 +71,7 @@ fn stage(folder: &Path, data: &[u8]) -> Result<Pending> {
 pub fn tidy(folder: &Path) {
     const OLD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     for e in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let ours = e.file_name().to_str().is_some_and(|n| {
-            let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-            n.strip_prefix(STAGED)
-                .and_then(|n| n.strip_suffix(".part"))
-                .and_then(|n| n.split_once('-'))
-                .is_some_and(|(a, b)| number(a) && number(b))
-        });
+        let ours = e.file_name().to_str().is_some_and(is_staged);
         let old = || {
             let m = e.metadata().ok()?;
             Some(m.is_file() && m.modified().ok()?.elapsed().ok()? > OLD)
@@ -118,6 +131,9 @@ pub(crate) fn original(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Saves under the wished name. If it is taken, a number is added; existing files are never overwritten.
 pub fn save_unique(folder: &Path, stem: &str, extension: &str, data: &[u8]) -> Result<PathBuf> {
+    if extension.is_empty() || !extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(crate::Error::NoAccess);
+    }
     let stem = clean_name(stem);
     fs::create_dir_all(folder)?;
     let mut tmp = stage(folder, data)?;
@@ -202,6 +218,18 @@ pub fn free_space(folder: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_limits_and_extensions_are_checked() {
+        let d = std::env::temp_dir().join(format!("mescan-size-{}", std::process::id()));
+        for extension in ["", "pdf:stream", "../x", "pdf\\x", "x.exe"] {
+            assert_eq!(save_unique(&d, "test", extension, b""), Err(crate::Error::NoAccess));
+        }
+        let path = save_unique(&d, "test", "jpg", b"01234").unwrap();
+        assert_eq!(read_limited(&path, 4), Err(crate::Error::TooLarge));
+        assert_eq!(read_limited(&path, 5).unwrap(), b"01234");
+        fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn malicious_names_stay_harmless() {

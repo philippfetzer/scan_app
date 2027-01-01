@@ -84,8 +84,7 @@ pub(super) enum Leaving {
 
 impl Main {
     pub(super) fn at_stake(&self) -> Option<Stake> {
-        let exporting = self.export.as_ref().is_some_and(|f| f.running.is_some());
-        if self.scanning.is_some() || self.job.is_some() || exporting {
+        if self.scanning.is_some() || self.job.is_some() || self.active_export.is_some() {
             Some(Stake::Running)
         } else if self.unsaved.is_some() || self.editor.as_ref().is_some_and(|e| e.dirty) {
             Some(Stake::Unsaved)
@@ -165,8 +164,8 @@ impl Main {
                 j.stopping = true;
                 j.cancel.cancel();
             }
-            if let Some(f) = &self.export {
-                f.cancel.cancel();
+            if let Some((_, cancel)) = &self.active_export {
+                cancel.cancel();
             }
         }
         let text = t(if self.leaving == Some(Leaving::Cancel) {

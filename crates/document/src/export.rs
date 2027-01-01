@@ -34,6 +34,17 @@ pub fn finished(original: &[u8], steps: &Steps) -> Result<RgbImage> {
     Ok(imaging::render(i, steps, true))
 }
 
+/// File name suggestions only need readable text. Never reduce before clearing a redaction,
+/// and keep full detail when a crop selects a small part of the glass.
+pub fn suggestion_words(original: &[u8], steps: &Steps, language: &str) -> Result<Vec<Word>> {
+    let page = if steps.redact.is_empty() && steps.crop.is_none() {
+        imaging::render(imaging::decode_reduced(original, recognition::MAX_EDGE)?, steps, true)
+    } else {
+        finished(original, steps)?
+    };
+    recognition::recognise(&page, language)
+}
+
 fn scaled(i: RgbImage, dpi: u32, target: u32) -> RgbImage {
     if target >= dpi {
         return i;
@@ -73,11 +84,12 @@ pub fn pdf_page(original: &[u8], steps: &Steps, dpi: u32, quality: Quality, lang
     let small = scaled(full, dpi, target);
     let (width, height) = small.dimensions();
     let k = width as f32 / fw.max(1) as f32;
+    let ky = height as f32 / fh.max(1) as f32;
     for w in &mut words {
         w.x *= k;
-        w.y *= k;
+        w.y *= ky;
         w.width *= k;
-        w.height *= k;
+        w.height *= ky;
     }
     let picture = match steps.mode {
         Mode::BlackWhite => Picture::Bits(
@@ -115,8 +127,14 @@ pub fn pdf_page(original: &[u8], steps: &Steps, dpi: u32, quality: Quality, lang
 /// The scan as it is, without what does not belong to the picture, and whether it is grey. `None` if the page was edited
 /// or the file is not an ordinary JPEG.
 fn untouched(original: &[u8], steps: &Steps) -> Option<(Vec<u8>, bool)> {
-    let channels = jpeg::sampling(original).filter(|_| steps.is_original())?.len();
-    matches!(channels, 1 | 3).then_some((jpeg::plain(original)?, channels == 1))
+    if !steps.is_original() {
+        return None;
+    }
+    let channels = jpeg::sampling(original)?.len();
+    if !matches!(channels, 1 | 3) {
+        return None;
+    }
+    Some((jpeg::plain(original)?, channels == 1))
 }
 
 /// Page as an image file. A JPEG knows its size on paper.
@@ -192,8 +210,14 @@ fn dates(text: &str) -> Vec<String> {
         parts.push((digits.parse().unwrap_or(u32::MAX), digits.len(), next));
     }
     let valid = |y: u32, m: u32, d: u32| {
-        ((1950..2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d))
-            .then(|| format!("{y:04}-{m:02}-{d:02}"))
+        let days = match m {
+            2 if y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => 0,
+        };
+        ((1950..2100).contains(&y) && (1..=days).contains(&d)).then(|| format!("{y:04}-{m:02}-{d:02}"))
     };
     for w in parts.windows(3) {
         let [(a, la, s1), (b, lb, s2), (c, lc, _)] = w else {
@@ -212,7 +236,9 @@ fn dates(text: &str) -> Vec<String> {
             let day_first = valid(*c, *b, *a);
             // With dots or dashes the day always comes first, with slashes it depends on the country
             let month_first = if s1 == '/' && a != b { valid(*c, *a, *b) } else { None };
-            return day_first.into_iter().chain(month_first).collect();
+            if day_first.is_some() || month_first.is_some() {
+                return day_first.into_iter().chain(month_first).collect();
+            }
         }
     }
     Vec::new()
@@ -230,6 +256,9 @@ mod tests {
         assert_eq!(dates("2026\u{5e74}12\u{6708}29\u{65e5}"), ["2026-12-29"]);
         assert_eq!(dates("03/04/2026"), ["2026-04-03", "2026-03-04"]);
         assert_eq!(dates("12/29/2026"), ["2026-12-29"]);
+        assert!(dates("29.02.2026").is_empty());
+        assert!(dates("2026-04-31").is_empty());
+        assert_eq!(dates("31.04.2026 29.02.2024"), ["2024-02-29"]);
         for none in ["", "1.2.3", "99.99.2026", "Tel. 0221 123 456", "12345.67.8901"] {
             assert!(dates(none).is_empty(), "{none}");
         }
